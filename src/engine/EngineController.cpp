@@ -4707,6 +4707,9 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                     const double ms=n>0&&n<32?std::wcstod(v,nullptr):55.0;
                     return int64_t(std::clamp(std::isfinite(ms)?ms:55.0,20.0,120.0)*10000.0);
                 }();
+                // Content interval the per-gap pairs are timed against (two display refreshes:
+                // a 30 FPS game on 60 Hz). 0 when per-gap is off.
+                int64_t perGapNominal100ns=0;
                 const bool perGapFg=perGapFgEnabled&&options.fg&&!isImage&&isStream&&dedupActive&&!adaptiveFg&&
                     options.fgMultiplier>2&&!presentSinkFrameGeneration(options.settings.frameGenerationBackend);
                 if(perGapFg){
@@ -4721,6 +4724,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                         while(chosen>2&&!displayFgMultiplierSelectable(options.settings.frameGenerationBackend,chosen))--chosen;
                     }else if(gap>perGapMax100ns)++perGapHitches;
                     previewFgMultiplier=chosen;
+                    if(target>0.01)perGapNominal100ns=int64_t(std::llround(2e7/target));
                     ++perGapCounts[std::min<unsigned>(chosen,8)];
                     const auto now100=host100ns();
                     if(now100>=nextPerGapLog){nextPerGapLog=now100+50000000;
@@ -4783,9 +4787,12 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                 // steady nominal cadence (capturePeriod*2 for 60->30, smooth nominalPeriod
                 // for Auto-Dedup) rather than a transient 3-slot/4-slot hitch span (50/66.7ms).
                 // Actual A/B PTS timestamps stay untouched so motion interpolation stays exact.
+                // Per-gap pairs keep the normal content phase: a long gap is filled on the
+                // same grid instead of moving its whole pair later (see perGapNominal100ns).
                 const auto nominalPhaseInterval=
                     (cardTiming&&halfRate)?capturePeriod*2:
                     (cardTiming&&dedupActive)?contentDedup.nominalPeriod(capturePeriod):
+                    perGapNominal100ns>0?perGapNominal100ns:
                     liveInterval;
                 const bool stretchedPair=cardTiming&&(halfRate||dedupActive)&&liveInterval>nominalPhaseInterval*5/4;
                 lastNominalPhaseInterval100ns=nominalPhaseInterval;
@@ -4807,7 +4814,13 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                 // The pair's real span, as in 2.2.2: a stretched pair's generated frame is
                 // shown span/2 before B and must be ready there. schedulerSafeCap (nominal)
                 // still bounds the phase (#401).
-                const auto legacyPairDelay=presentSinkFrameGeneration(options.settings.frameGenerationBackend)?0:liveInterval+processingAllowance;
+                // Per-gap: every pair is presented one nominal content interval after its B
+                // arrives, whatever its own span. Generated frames sit at their source times
+                // before B, so a 50 ms gap's first frame is due as B arrives and A, the
+                // generated frames and B land one refresh apart; LivePairLatency still raises
+                // the phase when the GPU cannot make that (a 66 ms gap needs ~17 ms more).
+                const auto legacyPairDelay=presentSinkFrameGeneration(options.settings.frameGenerationBackend)?0:
+                    (perGapNominal100ns>0?perGapNominal100ns:liveInterval)+processingAllowance;
                 // Dedup corrects the content PTS, but the kept callbacks can still arrive
                 // 17/33 ms apart for a 40 fps game. Map both times through the capture clock.
                 const bool smoothAnchor=pairAnchoredLive&&options.fg&&!isStream&&!legacyLivePacing&&
