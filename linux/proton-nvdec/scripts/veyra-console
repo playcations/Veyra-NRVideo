@@ -108,6 +108,8 @@ if ! pgrep -f 'veyra_qml_ui[.]exe' >/dev/null; then
     export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
     export VEYRA_NVDEC="${VEYRA_NVDEC:-1}"
     export VEYRA_NVDEC_LOG="${VEYRA_NVDEC_LOG:-1}"
+    # Per-gap frame generation (feat/per-gap-fg builds only; stock Veyra ignores it).
+    export VEYRA_FG_PER_GAP="${VEYRA_FG_PER_GAP:-1}"
     nohup "/home/steamheadless/.local/share/Steam/steamapps/common/Proton 11.0/proton" \
         waitforexitandrun "/home/steamheadless/Applications/Veyra-2.2.0/Veyra.exe" \
         >/home/steamheadless/.local/state/veyra/launcher.log 2>&1 </dev/null &
