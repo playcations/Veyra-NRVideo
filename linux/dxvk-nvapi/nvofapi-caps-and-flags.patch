@@ -1,0 +1,567 @@
+From 4b90087f3c89c5798eb6f5bb602c2db49fd9259c Mon Sep 17 00:00:00 2001
+From: Shawn <5414767+playcations@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 23:28:52 -0500
+Subject: [PATCH 1/2] nvofapi: Query Vulkan optical flow caps and forward
+ session init flags
+
+---
+ src/nvofapi.cpp                  |   3 +
+ src/nvofapi/nvofapi_instance.cpp | 155 +++++++++++++++++++++++++++++--
+ src/nvofapi/nvofapi_instance.h   |   1 +
+ 3 files changed, 152 insertions(+), 7 deletions(-)
+
+diff --git a/src/nvofapi.cpp b/src/nvofapi.cpp
+index 34b8733..a02378b 100644
+--- a/src/nvofapi.cpp
++++ b/src/nvofapi.cpp
+@@ -78,6 +78,9 @@ NVOFAPI_FUNCTION OFSessionGetCaps(NvOFHandle hOf, NV_OF_CAPS capsParam, uint32_t
+         log::trace(n, log::fmt::hnd(hOf), capsParam, log::fmt::ptr(capsVal), log::fmt::ptr(size));
+ 
+     auto nvOF = reinterpret_cast<NvOFInstance*>(hOf);
++    if (!nvOF) {
++        return ErrorGeneric(n);
++    }
+ 
+     return nvOF->GetCaps(capsParam, capsVal, size);
+ }
+diff --git a/src/nvofapi/nvofapi_instance.cpp b/src/nvofapi/nvofapi_instance.cpp
+index 5d03337..ce986be 100644
+--- a/src/nvofapi/nvofapi_instance.cpp
++++ b/src/nvofapi/nvofapi_instance.cpp
+@@ -55,9 +55,56 @@ namespace dxvk {
+         return -1;
+     }
+ 
++    namespace {
++        VkOpticalFlowGridSizeFlagBitsNV ToVkOutputGridSize(NV_OF_OUTPUT_VECTOR_GRID_SIZE grid) {
++            switch (grid) {
++                case NV_OF_OUTPUT_VECTOR_GRID_SIZE_1:
++                    return VK_OPTICAL_FLOW_GRID_SIZE_1X1_BIT_NV;
++                case NV_OF_OUTPUT_VECTOR_GRID_SIZE_2:
++                    return VK_OPTICAL_FLOW_GRID_SIZE_2X2_BIT_NV;
++                case NV_OF_OUTPUT_VECTOR_GRID_SIZE_4:
++                default:
++                    return VK_OPTICAL_FLOW_GRID_SIZE_4X4_BIT_NV;
++            }
++        }
++
++        VkOpticalFlowGridSizeFlagBitsNV ToVkHintGridSize(NV_OF_HINT_VECTOR_GRID_SIZE grid) {
++            switch (grid) {
++                case NV_OF_HINT_VECTOR_GRID_SIZE_1:
++                    return VK_OPTICAL_FLOW_GRID_SIZE_1X1_BIT_NV;
++                case NV_OF_HINT_VECTOR_GRID_SIZE_2:
++                    return VK_OPTICAL_FLOW_GRID_SIZE_2X2_BIT_NV;
++                case NV_OF_HINT_VECTOR_GRID_SIZE_4:
++                    return VK_OPTICAL_FLOW_GRID_SIZE_4X4_BIT_NV;
++                case NV_OF_HINT_VECTOR_GRID_SIZE_8:
++                    return VK_OPTICAL_FLOW_GRID_SIZE_8X8_BIT_NV;
++                default:
++                    return VK_OPTICAL_FLOW_GRID_SIZE_4X4_BIT_NV;
++            }
++        }
++    }
++
++    bool NvOFInstance::QueryOpticalFlowProperties(VkPhysicalDeviceOpticalFlowPropertiesNV& props) const {
++        if (!m_vk || !m_vk->IsAvailable() || !m_vkPhysicalDevice)
++            return false;
++
++        props = {};
++        props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPTICAL_FLOW_PROPERTIES_NV;
++
++        VkPhysicalDeviceProperties2 props2{};
++        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
++        props2.pNext = &props;
++
++        m_vk->GetPhysicalDeviceProperties2(m_vkInstance, m_vkPhysicalDevice, &props2);
++        return true;
++    }
++
+     NV_OF_STATUS NvOFInstance::InitSession(const NV_OF_INIT_PARAMS* initParams) {
+         static constexpr auto n = FUNC;
+ 
++        if (!initParams)
++            return NV_OF_ERR_INVALID_PTR;
++
+         if (log::tracing())
+             log::trace(n,
+                 initParams->width,
+@@ -78,7 +125,28 @@ namespace dxvk {
+         createInfo.sType = VK_STRUCTURE_TYPE_OPTICAL_FLOW_SESSION_CREATE_INFO_NV;
+         createInfo.width = initParams->width;
+         createInfo.height = initParams->height;
+-        createInfo.outputGridSize = VK_OPTICAL_FLOW_GRID_SIZE_4X4_BIT_NV;
++        createInfo.outputGridSize = ToVkOutputGridSize(initParams->outGridSize);
++
++        if (!initParams->hPrivData) {
++            createInfo.flowVectorFormat = VK_FORMAT_R16G16_SINT;
++        }
++        if (initParams->enableOutputCost == NV_OF_TRUE) {
++            createInfo.flags |= VK_OPTICAL_FLOW_SESSION_CREATE_ENABLE_COST_BIT_NV;
++            createInfo.costFormat = VK_FORMAT_R8_UINT;
++        }
++        if (initParams->predDirection == NV_OF_PRED_DIRECTION_BOTH) {
++            createInfo.flags |= VK_OPTICAL_FLOW_SESSION_CREATE_BOTH_DIRECTIONS_BIT_NV;
++        }
++        if (initParams->enableGlobalFlow == NV_OF_TRUE) {
++            createInfo.flags |= VK_OPTICAL_FLOW_SESSION_CREATE_ENABLE_GLOBAL_FLOW_BIT_NV;
++        }
++        if (initParams->enableRoi == NV_OF_TRUE) {
++            createInfo.flags |= VK_OPTICAL_FLOW_SESSION_CREATE_ALLOW_REGIONS_BIT_NV;
++        }
++        if (initParams->enableExternalHints == NV_OF_TRUE) {
++            createInfo.flags |= VK_OPTICAL_FLOW_SESSION_CREATE_ENABLE_HINT_BIT_NV;
++            createInfo.hintGridSize = ToVkHintGridSize(initParams->hintGridSize);
++        }
+ 
+         switch (initParams->perfLevel) {
+             case NV_OF_PERF_LEVEL_SLOW:
+@@ -150,16 +218,88 @@ namespace dxvk {
+     }
+ 
+     NV_OF_STATUS NvOFInstance::GetCaps(NV_OF_CAPS param, uint32_t* capsVal, uint32_t* size) const {
+-        if (param == NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES) {
+-            *size = 1;
+-            if (capsVal) {
+-                *capsVal = NV_OF_OUTPUT_VECTOR_GRID_SIZE_4;
++        if (!size)
++            return NV_OF_ERR_INVALID_PTR;
++
++        VkPhysicalDeviceOpticalFlowPropertiesNV props{};
++        const bool hasProps = QueryOpticalFlowProperties(props);
++
++        auto writeGridSizes = [&](const uint32_t* grids, uint32_t count) -> NV_OF_STATUS {
++            if (!capsVal) {
++                *size = count;
++                return NV_OF_SUCCESS;
++            }
++            if (count > 0 && *size == 0)
++                return NV_OF_ERR_INVALID_PARAM;
++
++            const uint32_t toCopy = std::min(*size, count);
++            for (uint32_t i = 0; i < toCopy; ++i)
++                capsVal[i] = grids[i];
++            *size = toCopy;
++            return NV_OF_SUCCESS;
++        };
++
++        auto writeScalar = [&](uint32_t value) -> NV_OF_STATUS {
++            if (!capsVal) {
++                *size = 1;
++                return NV_OF_SUCCESS;
+             }
++            if (*size == 0)
++                return NV_OF_ERR_INVALID_PARAM;
+ 
+-            // XXX[ljm] query VkPhysicalDevice for actual support
++            *capsVal = value;
++            *size = 1;
+             return NV_OF_SUCCESS;
++        };
++
++        switch (param) {
++            case NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES: {
++                const VkOpticalFlowGridSizeFlagsNV mask = hasProps ? props.supportedOutputGridSizes : 0;
++                uint32_t grids[3]{};
++                uint32_t count = 0;
++                if (mask & VK_OPTICAL_FLOW_GRID_SIZE_1X1_BIT_NV)
++                    grids[count++] = NV_OF_OUTPUT_VECTOR_GRID_SIZE_1;
++                if (mask & VK_OPTICAL_FLOW_GRID_SIZE_2X2_BIT_NV)
++                    grids[count++] = NV_OF_OUTPUT_VECTOR_GRID_SIZE_2;
++                if (mask & VK_OPTICAL_FLOW_GRID_SIZE_4X4_BIT_NV)
++                    grids[count++] = NV_OF_OUTPUT_VECTOR_GRID_SIZE_4;
++                if (count == 0)
++                    grids[count++] = NV_OF_OUTPUT_VECTOR_GRID_SIZE_4;
++                return writeGridSizes(grids, count);
++            }
++            case NV_OF_CAPS_SUPPORTED_HINT_GRID_SIZES: {
++                const VkOpticalFlowGridSizeFlagsNV mask = hasProps ? props.supportedHintGridSizes : 0;
++                uint32_t grids[4]{};
++                uint32_t count = 0;
++                if (mask & VK_OPTICAL_FLOW_GRID_SIZE_1X1_BIT_NV)
++                    grids[count++] = NV_OF_HINT_VECTOR_GRID_SIZE_1;
++                if (mask & VK_OPTICAL_FLOW_GRID_SIZE_2X2_BIT_NV)
++                    grids[count++] = NV_OF_HINT_VECTOR_GRID_SIZE_2;
++                if (mask & VK_OPTICAL_FLOW_GRID_SIZE_4X4_BIT_NV)
++                    grids[count++] = NV_OF_HINT_VECTOR_GRID_SIZE_4;
++                if (mask & VK_OPTICAL_FLOW_GRID_SIZE_8X8_BIT_NV)
++                    grids[count++] = NV_OF_HINT_VECTOR_GRID_SIZE_8;
++                return writeGridSizes(grids, count);
++            }
++            case NV_OF_CAPS_SUPPORT_HINT_WITH_OF_MODE:
++                return hasProps ? writeScalar(props.hintSupported ? 1u : 0u) : NV_OF_ERR_GENERIC;
++            case NV_OF_CAPS_SUPPORT_HINT_WITH_ST_MODE:
++                return hasProps ? writeScalar(0u) : NV_OF_ERR_GENERIC;
++            case NV_OF_CAPS_WIDTH_MIN:
++                return hasProps ? writeScalar(props.minWidth) : NV_OF_ERR_GENERIC;
++            case NV_OF_CAPS_HEIGHT_MIN:
++                return hasProps ? writeScalar(props.minHeight) : NV_OF_ERR_GENERIC;
++            case NV_OF_CAPS_WIDTH_MAX:
++                return hasProps ? writeScalar(props.maxWidth) : NV_OF_ERR_GENERIC;
++            case NV_OF_CAPS_HEIGHT_MAX:
++                return hasProps ? writeScalar(props.maxHeight) : NV_OF_ERR_GENERIC;
++            case NV_OF_CAPS_SUPPORT_ROI:
++                return hasProps ? writeScalar(props.maxNumRegionsOfInterest > 0 ? 1u : 0u) : NV_OF_ERR_GENERIC;
++            case NV_OF_CAPS_SUPPORT_ROI_MAX_NUM:
++                return hasProps ? writeScalar(props.maxNumRegionsOfInterest) : NV_OF_ERR_GENERIC;
++            default:
++                return NV_OF_ERR_GENERIC;
+         }
+-        return NV_OF_ERR_GENERIC;
+     }
+ 
+     void NvOFInstance::RegisterBuffer(const NV_OF_REGISTER_RESOURCE_PARAMS_VK* registerParams) const {
+@@ -171,6 +311,7 @@ namespace dxvk {
+     void NvOFInstance::RecordCmdBuf(const NV_OF_EXECUTE_INPUT_PARAMS_VK* inParams, NV_OF_EXECUTE_OUTPUT_PARAMS_VK* outParams, VkCommandBuffer cmdBuf) const {
+         BindImageToSession(inParams->inputFrame, VK_OPTICAL_FLOW_SESSION_BINDING_POINT_INPUT_NV);
+         BindImageToSession(inParams->referenceFrame, VK_OPTICAL_FLOW_SESSION_BINDING_POINT_REFERENCE_NV);
++        BindImageToSession(inParams->externalHints, VK_OPTICAL_FLOW_SESSION_BINDING_POINT_HINT_NV);
+         BindImageToSession(outParams->outputBuffer, VK_OPTICAL_FLOW_SESSION_BINDING_POINT_FLOW_VECTOR_NV);
+         BindImageToSession(outParams->outputCostBuffer, VK_OPTICAL_FLOW_SESSION_BINDING_POINT_COST_NV);
+         BindImageToSession(outParams->bwdOutputBuffer, VK_OPTICAL_FLOW_SESSION_BINDING_POINT_BACKWARD_FLOW_VECTOR_NV);
+diff --git a/src/nvofapi/nvofapi_instance.h b/src/nvofapi/nvofapi_instance.h
+index 458f0da..302a971 100644
+--- a/src/nvofapi/nvofapi_instance.h
++++ b/src/nvofapi/nvofapi_instance.h
+@@ -74,5 +74,6 @@ namespace dxvk {
+         PFN_vkGetPhysicalDeviceQueueFamilyProperties m_vkGetPhysicalDeviceQueueFamilyProperties{};
+ 
+         [[nodiscard]] uint32_t GetVkOFAQueue() const;
++        [[nodiscard]] bool QueryOpticalFlowProperties(VkPhysicalDeviceOpticalFlowPropertiesNV& props) const;
+     };
+ }
+-- 
+2.53.0
+
+
+From ba629be8512d9fae6005cc84c8081aa0aeda471b Mon Sep 17 00:00:00 2001
+From: Shawn <5414767+playcations@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 23:28:52 -0500
+Subject: [PATCH 2/2] tests: Add nvofapi GetCaps and InitSession unit tests
+
+---
+ tests/mocks/vulkan_mocks.h |  40 ++++++-
+ tests/nvofapi_vk.cpp       | 230 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 269 insertions(+), 1 deletion(-)
+
+diff --git a/tests/mocks/vulkan_mocks.h b/tests/mocks/vulkan_mocks.h
+index 2c80ad3..ed8cec9 100644
+--- a/tests/mocks/vulkan_mocks.h
++++ b/tests/mocks/vulkan_mocks.h
+@@ -13,6 +13,7 @@ struct ConfigureProps {
+     VkPhysicalDeviceFragmentShadingRatePropertiesKHR* fragmentShadingRateProps;
+     VkPhysicalDeviceComputeShaderDerivativesPropertiesKHR* computeShaderDerivativesProps;
+     VkPhysicalDeviceRayTracingInvocationReorderPropertiesNV* rayTracingInvocationReorderProps;
++    VkPhysicalDeviceOpticalFlowPropertiesNV* opticalFlowProps;
+ };
+ 
+ class VkDeviceMock {
+@@ -29,6 +30,14 @@ class VkDeviceMock {
+     MAKE_MOCK3(vkLatencySleepNV, VkResult(VkDevice, VkSwapchainKHR, const VkLatencySleepInfoNV*));
+     MAKE_MOCK3(vkGetLatencyTimingsNV, void(VkDevice, VkSwapchainKHR, VkGetLatencyMarkerInfoNV*));
+     MAKE_MOCK3(vkSetLatencyMarkerNV, void(VkDevice, VkSwapchainKHR, const VkSetLatencyMarkerInfoNV*));
++    MAKE_MOCK4(vkGetDeviceQueue, void(VkDevice, uint32_t, uint32_t, VkQueue*));
++    MAKE_MOCK4(vkCreateCommandPool, VkResult(VkDevice, const VkCommandPoolCreateInfo*, const VkAllocationCallbacks*, VkCommandPool*));
++    MAKE_MOCK3(vkDestroyCommandPool, void(VkDevice, VkCommandPool, const VkAllocationCallbacks*));
++    MAKE_MOCK3(vkAllocateCommandBuffers, VkResult(VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer*));
++    MAKE_MOCK4(vkCreateOpticalFlowSessionNV, VkResult(VkDevice, const VkOpticalFlowSessionCreateInfoNV*, const VkAllocationCallbacks*, VkOpticalFlowSessionNV*));
++    MAKE_MOCK3(vkDestroyOpticalFlowSessionNV, void(VkDevice, VkOpticalFlowSessionNV, const VkAllocationCallbacks*));
++    MAKE_MOCK5(vkBindOpticalFlowSessionImageNV, VkResult(VkDevice, VkOpticalFlowSessionNV, VkOpticalFlowSessionBindingPointNV, VkImageView, VkImageLayout));
++    MAKE_MOCK3(vkCmdOpticalFlowExecuteNV, void(VkCommandBuffer, VkOpticalFlowSessionNV, const VkOpticalFlowExecuteInfoNV*));
+ 
+     static VkResult CreateSemaphore(VkDevice device, const VkSemaphoreCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkSemaphore* pSemaphore) {
+         return reinterpret_cast<VkDeviceMock*>(device)->vkCreateSemaphore(device, pCreateInfo, pAllocator, pSemaphore);
+@@ -69,6 +78,30 @@ class VkDeviceMock {
+     static void SetLatencyMarkerNV(VkDevice device, VkSwapchainKHR swapchain, const VkSetLatencyMarkerInfoNV* pLatencyMarkerInfo) {
+         reinterpret_cast<VkDeviceMock*>(device)->vkSetLatencyMarkerNV(device, swapchain, pLatencyMarkerInfo);
+     }
++    static void GetDeviceQueue(VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex, VkQueue* pQueue) {
++        reinterpret_cast<VkDeviceMock*>(device)->vkGetDeviceQueue(device, queueFamilyIndex, queueIndex, pQueue);
++    }
++    static VkResult CreateCommandPool(VkDevice device, const VkCommandPoolCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkCommandPool* pCommandPool) {
++        return reinterpret_cast<VkDeviceMock*>(device)->vkCreateCommandPool(device, pCreateInfo, pAllocator, pCommandPool);
++    }
++    static void DestroyCommandPool(VkDevice device, VkCommandPool commandPool, const VkAllocationCallbacks* pAllocator) {
++        reinterpret_cast<VkDeviceMock*>(device)->vkDestroyCommandPool(device, commandPool, pAllocator);
++    }
++    static VkResult AllocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo* pAllocateInfo, VkCommandBuffer* pCommandBuffers) {
++        return reinterpret_cast<VkDeviceMock*>(device)->vkAllocateCommandBuffers(device, pAllocateInfo, pCommandBuffers);
++    }
++    static VkResult CreateOpticalFlowSessionNV(VkDevice device, const VkOpticalFlowSessionCreateInfoNV* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkOpticalFlowSessionNV* pSession) {
++        return reinterpret_cast<VkDeviceMock*>(device)->vkCreateOpticalFlowSessionNV(device, pCreateInfo, pAllocator, pSession);
++    }
++    static void DestroyOpticalFlowSessionNV(VkDevice device, VkOpticalFlowSessionNV session, const VkAllocationCallbacks* pAllocator) {
++        reinterpret_cast<VkDeviceMock*>(device)->vkDestroyOpticalFlowSessionNV(device, session, pAllocator);
++    }
++    static VkResult BindOpticalFlowSessionImageNV(VkDevice device, VkOpticalFlowSessionNV session, VkOpticalFlowSessionBindingPointNV bindingPoint, VkImageView view, VkImageLayout layout) {
++        return reinterpret_cast<VkDeviceMock*>(device)->vkBindOpticalFlowSessionImageNV(device, session, bindingPoint, view, layout);
++    }
++    static void CmdOpticalFlowExecuteNV(VkCommandBuffer commandBuffer, VkOpticalFlowSessionNV session, const VkOpticalFlowExecuteInfoNV* pExecuteInfo) {
++        reinterpret_cast<VkDeviceMock*>(commandBuffer)->vkCmdOpticalFlowExecuteNV(commandBuffer, session, pExecuteInfo);
++    }
+ };
+ 
+ class VkPhysicalDeviceMock {
+@@ -174,7 +207,8 @@ class VkMock final : public mock_interface<dxvk::Vk> {
+             .driverProps = nullptr,
+             .fragmentShadingRateProps = nullptr,
+             .computeShaderDerivativesProps = nullptr,
+-            .rayTracingInvocationReorderProps = nullptr};
++            .rayTracingInvocationReorderProps = nullptr,
++            .opticalFlowProps = nullptr};
+ 
+         auto next = reinterpret_cast<VkBaseOutStructure*>(props);
+         while (next != nullptr) {
+@@ -203,6 +237,10 @@ class VkMock final : public mock_interface<dxvk::Vk> {
+                     vkProps.rayTracingInvocationReorderProps = reinterpret_cast<VkPhysicalDeviceRayTracingInvocationReorderPropertiesNV*>(next);
+                     break;
+                 }
++                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPTICAL_FLOW_PROPERTIES_NV: {
++                    vkProps.opticalFlowProps = reinterpret_cast<VkPhysicalDeviceOpticalFlowPropertiesNV*>(next);
++                    break;
++                }
+                 default:
+                     break;
+             }
+diff --git a/tests/nvofapi_vk.cpp b/tests/nvofapi_vk.cpp
+index fa753d5..7af3454 100644
+--- a/tests/nvofapi_vk.cpp
++++ b/tests/nvofapi_vk.cpp
+@@ -44,5 +44,235 @@ TEST_CASE("Vk methods succeed", "[.vk]") {
+             NvOFHandle hOFInstance;
+             REQUIRE(functionList.nvCreateOpticalFlowVk(vkInstance, vkPhysicalDevice, reinterpret_cast<VkDevice>(vkDevice.get()), &hOFInstance) == NV_OF_ERR_GENERIC);
+         }
++
++        SECTION("CreateInstanceVk succeeds and supports GetCaps and InitSession") {
++            auto vkPhysicalDevice = std::make_unique<VkPhysicalDeviceMock>();
++            auto* vkPtr = vk.get();
++
++            ALLOW_CALL(*vkPtr, IsAvailable()).RETURN(true);
++            ALLOW_CALL(*vkPtr, GetInstanceProcAddr(_, eq(std::string_view("vkGetPhysicalDeviceQueueFamilyProperties"))))
++                .RETURN(reinterpret_cast<PFN_vkVoidFunction>(VkPhysicalDeviceMock::GetPhysicalDeviceQueueFamilyProperties));
++            ALLOW_CALL(*vkPtr, GetDeviceProcAddr(_, _))
++                .RETURN(nullptr);
++            ALLOW_CALL(*vkPtr, GetDeviceProcAddr(_, eq(std::string_view("vkGetDeviceQueue"))))
++                .RETURN(reinterpret_cast<PFN_vkVoidFunction>(VkDeviceMock::GetDeviceQueue));
++            ALLOW_CALL(*vkPtr, GetDeviceProcAddr(_, eq(std::string_view("vkCreateCommandPool"))))
++                .RETURN(reinterpret_cast<PFN_vkVoidFunction>(VkDeviceMock::CreateCommandPool));
++            ALLOW_CALL(*vkPtr, GetDeviceProcAddr(_, eq(std::string_view("vkDestroyCommandPool"))))
++                .RETURN(reinterpret_cast<PFN_vkVoidFunction>(VkDeviceMock::DestroyCommandPool));
++            ALLOW_CALL(*vkPtr, GetDeviceProcAddr(_, eq(std::string_view("vkAllocateCommandBuffers"))))
++                .RETURN(reinterpret_cast<PFN_vkVoidFunction>(VkDeviceMock::AllocateCommandBuffers));
++            ALLOW_CALL(*vkPtr, GetDeviceProcAddr(_, eq(std::string_view("vkCreateOpticalFlowSessionNV"))))
++                .RETURN(reinterpret_cast<PFN_vkVoidFunction>(VkDeviceMock::CreateOpticalFlowSessionNV));
++            ALLOW_CALL(*vkPtr, GetDeviceProcAddr(_, eq(std::string_view("vkDestroyOpticalFlowSessionNV"))))
++                .RETURN(reinterpret_cast<PFN_vkVoidFunction>(VkDeviceMock::DestroyOpticalFlowSessionNV));
++            ALLOW_CALL(*vkPtr, GetDeviceProcAddr(_, eq(std::string_view("vkBindOpticalFlowSessionImageNV"))))
++                .RETURN(reinterpret_cast<PFN_vkVoidFunction>(VkDeviceMock::BindOpticalFlowSessionImageNV));
++            ALLOW_CALL(*vkPtr, GetDeviceProcAddr(_, eq(std::string_view("vkCmdOpticalFlowExecuteNV"))))
++                .RETURN(reinterpret_cast<PFN_vkVoidFunction>(VkDeviceMock::CmdOpticalFlowExecuteNV));
++
++            ALLOW_CALL(*vkPhysicalDevice, vkGetPhysicalDeviceQueueFamilyProperties(_, _, nullptr))
++                .SIDE_EFFECT(*_2 = 1);
++            ALLOW_CALL(*vkPhysicalDevice, vkGetPhysicalDeviceQueueFamilyProperties(_, _, ne(nullptr)))
++                .SIDE_EFFECT(_3[0].queueFlags = VK_QUEUE_OPTICAL_FLOW_BIT_NV);
++
++            ALLOW_CALL(*vkDevice, vkGetDeviceQueue(_, 0U, 0U, _));
++            ALLOW_CALL(*vkDevice, vkCreateCommandPool(_, _, _, _)).RETURN(VK_SUCCESS);
++            ALLOW_CALL(*vkDevice, vkDestroyCommandPool(_, _, _));
++            ALLOW_CALL(*vkDevice, vkAllocateCommandBuffers(_, _, _)).RETURN(VK_SUCCESS);
++            ALLOW_CALL(*vkDevice, vkDestroyOpticalFlowSessionNV(_, _, _));
++
++            resourceFactory = std::make_unique<MockFactory>(std::move(vk));
++
++            VkInstance vkInstance{};
++            NvOFHandle hOFInstance{};
++            REQUIRE(functionList.nvCreateOpticalFlowVk(
++                        vkInstance,
++                        reinterpret_cast<VkPhysicalDevice>(vkPhysicalDevice.get()),
++                        reinterpret_cast<VkDevice>(vkDevice.get()),
++                        &hOFInstance)
++                == NV_OF_SUCCESS);
++
++            SECTION("GetCaps reports Vulkan optical flow properties") {
++                ALLOW_CALL(*vkPtr, GetPhysicalDeviceProperties2(_, _, _))
++                    .SIDE_EFFECT(
++                        VkMock::ConfigureGetPhysicalDeviceProperties2(_3,
++                            [](auto props) {
++                                REQUIRE(props.opticalFlowProps != nullptr);
++                                props.opticalFlowProps->supportedOutputGridSizes = VK_OPTICAL_FLOW_GRID_SIZE_1X1_BIT_NV | VK_OPTICAL_FLOW_GRID_SIZE_2X2_BIT_NV | VK_OPTICAL_FLOW_GRID_SIZE_4X4_BIT_NV;
++                                props.opticalFlowProps->supportedHintGridSizes = VK_OPTICAL_FLOW_GRID_SIZE_4X4_BIT_NV | VK_OPTICAL_FLOW_GRID_SIZE_8X8_BIT_NV;
++                                props.opticalFlowProps->hintSupported = VK_TRUE;
++                                props.opticalFlowProps->minWidth = 32;
++                                props.opticalFlowProps->minHeight = 32;
++                                props.opticalFlowProps->maxWidth = 8192;
++                                props.opticalFlowProps->maxHeight = 8192;
++                                props.opticalFlowProps->maxNumRegionsOfInterest = 4;
++                            }));
++
++                uint32_t size = 0;
++                REQUIRE(functionList.nvOFGetCaps(hOFInstance, NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES, nullptr, &size) == NV_OF_SUCCESS);
++                REQUIRE(size == 3);
++
++                std::array<uint32_t, 3> outGrids{};
++                REQUIRE(functionList.nvOFGetCaps(hOFInstance, NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES, outGrids.data(), &size) == NV_OF_SUCCESS);
++                REQUIRE(size == 3);
++                REQUIRE(outGrids[0] == NV_OF_OUTPUT_VECTOR_GRID_SIZE_1);
++                REQUIRE(outGrids[1] == NV_OF_OUTPUT_VECTOR_GRID_SIZE_2);
++                REQUIRE(outGrids[2] == NV_OF_OUTPUT_VECTOR_GRID_SIZE_4);
++
++                // Truncation when caller passes a smaller buffer
++                uint32_t smallSize = 2;
++                std::array<uint32_t, 2> smallOutGrids{};
++                REQUIRE(functionList.nvOFGetCaps(hOFInstance, NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES, smallOutGrids.data(), &smallSize) == NV_OF_SUCCESS);
++                REQUIRE(smallSize == 2);
++                REQUIRE(smallOutGrids[0] == NV_OF_OUTPUT_VECTOR_GRID_SIZE_1);
++                REQUIRE(smallOutGrids[1] == NV_OF_OUTPUT_VECTOR_GRID_SIZE_2);
++
++                // Hint grid sizes including 8x8
++                size = 0;
++                REQUIRE(functionList.nvOFGetCaps(hOFInstance, NV_OF_CAPS_SUPPORTED_HINT_GRID_SIZES, nullptr, &size) == NV_OF_SUCCESS);
++                REQUIRE(size == 2);
++
++                std::array<uint32_t, 2> hintGrids{};
++                REQUIRE(functionList.nvOFGetCaps(hOFInstance, NV_OF_CAPS_SUPPORTED_HINT_GRID_SIZES, hintGrids.data(), &size) == NV_OF_SUCCESS);
++                REQUIRE(size == 2);
++                REQUIRE(hintGrids[0] == NV_OF_HINT_VECTOR_GRID_SIZE_4);
++                REQUIRE(hintGrids[1] == NV_OF_HINT_VECTOR_GRID_SIZE_8);
++
++                auto queryScalar = [&](NV_OF_CAPS cap, uint32_t expected) {
++                    uint32_t count = 0;
++                    REQUIRE(functionList.nvOFGetCaps(hOFInstance, cap, nullptr, &count) == NV_OF_SUCCESS);
++                    REQUIRE(count == 1);
++
++                    uint32_t val = 0xdeadbeef;
++                    REQUIRE(functionList.nvOFGetCaps(hOFInstance, cap, &val, &count) == NV_OF_SUCCESS);
++                    REQUIRE(count == 1);
++                    REQUIRE(val == expected);
++                };
++
++                queryScalar(NV_OF_CAPS_SUPPORT_HINT_WITH_OF_MODE, 1);
++                queryScalar(NV_OF_CAPS_SUPPORT_HINT_WITH_ST_MODE, 0);
++                queryScalar(NV_OF_CAPS_WIDTH_MIN, 32);
++                queryScalar(NV_OF_CAPS_HEIGHT_MIN, 32);
++                queryScalar(NV_OF_CAPS_WIDTH_MAX, 8192);
++                queryScalar(NV_OF_CAPS_HEIGHT_MAX, 8192);
++                queryScalar(NV_OF_CAPS_SUPPORT_ROI, 1);
++                queryScalar(NV_OF_CAPS_SUPPORT_ROI_MAX_NUM, 4);
++
++                // Error handling
++                uint32_t zeroSize = 0;
++                uint32_t val = 0;
++                REQUIRE(functionList.nvOFGetCaps(hOFInstance, NV_OF_CAPS_WIDTH_MIN, nullptr, nullptr) == NV_OF_ERR_INVALID_PTR);
++                REQUIRE(functionList.nvOFGetCaps(hOFInstance, NV_OF_CAPS_WIDTH_MIN, &val, &zeroSize) == NV_OF_ERR_INVALID_PARAM);
++                REQUIRE(functionList.nvOFGetCaps(hOFInstance, NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES, &val, &zeroSize) == NV_OF_ERR_INVALID_PARAM);
++                REQUIRE(functionList.nvOFGetCaps(hOFInstance, NV_OF_CAPS_SUPPORT_MAX, &val, &size) == NV_OF_ERR_GENERIC);
++                REQUIRE(functionList.nvOFGetCaps(nullptr, NV_OF_CAPS_WIDTH_MIN, &val, &size) == NV_OF_ERR_GENERIC);
++            }
++
++            SECTION("GetCaps falls back to 4x4 output grid when driver reports empty masks") {
++                ALLOW_CALL(*vkPtr, GetPhysicalDeviceProperties2(_, _, _))
++                    .SIDE_EFFECT(
++                        VkMock::ConfigureGetPhysicalDeviceProperties2(_3,
++                            [](auto props) {
++                                REQUIRE(props.opticalFlowProps != nullptr);
++                                props.opticalFlowProps->supportedOutputGridSizes = 0;
++                                props.opticalFlowProps->supportedHintGridSizes = 0;
++                                props.opticalFlowProps->hintSupported = VK_FALSE;
++                                props.opticalFlowProps->maxNumRegionsOfInterest = 0;
++                            }));
++
++                uint32_t size = 0;
++                uint32_t grid = 0;
++                REQUIRE(functionList.nvOFGetCaps(hOFInstance, NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES, nullptr, &size) == NV_OF_SUCCESS);
++                REQUIRE(size == 1);
++                REQUIRE(functionList.nvOFGetCaps(hOFInstance, NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES, &grid, &size) == NV_OF_SUCCESS);
++                REQUIRE(size == 1);
++                REQUIRE(grid == NV_OF_OUTPUT_VECTOR_GRID_SIZE_4);
++
++                size = 99;
++                REQUIRE(functionList.nvOFGetCaps(hOFInstance, NV_OF_CAPS_SUPPORTED_HINT_GRID_SIZES, nullptr, &size) == NV_OF_SUCCESS);
++                REQUIRE(size == 0);
++
++                uint32_t scalar = 99;
++                size = 1;
++                REQUIRE(functionList.nvOFGetCaps(hOFInstance, NV_OF_CAPS_SUPPORT_ROI, &scalar, &size) == NV_OF_SUCCESS);
++                REQUIRE(scalar == 0);
++            }
++
++            SECTION("InitSession forwards grid sizes, formats, and session flags") {
++                VkOpticalFlowSessionCreateInfoNV captured{};
++                REQUIRE_CALL(*vkDevice, vkCreateOpticalFlowSessionNV(_, _, nullptr, _))
++                    .LR_SIDE_EFFECT(captured = *_2)
++                    .RETURN(VK_SUCCESS);
++
++                NV_OF_INIT_PARAMS initParams{};
++                initParams.width = 1920;
++                initParams.height = 1080;
++                initParams.outGridSize = NV_OF_OUTPUT_VECTOR_GRID_SIZE_2;
++                initParams.hintGridSize = NV_OF_HINT_VECTOR_GRID_SIZE_8;
++                initParams.mode = NV_OF_MODE_OPTICALFLOW;
++                initParams.perfLevel = NV_OF_PERF_LEVEL_SLOW;
++                initParams.enableExternalHints = NV_OF_TRUE;
++                initParams.enableOutputCost = NV_OF_TRUE;
++                initParams.enableRoi = NV_OF_TRUE;
++                initParams.predDirection = NV_OF_PRED_DIRECTION_BOTH;
++                initParams.enableGlobalFlow = NV_OF_TRUE;
++                initParams.inputBufferFormat = NV_OF_BUFFER_FORMAT_GRAYSCALE8;
++
++                REQUIRE(functionList.nvOFInit(hOFInstance, &initParams) == NV_OF_SUCCESS);
++                REQUIRE(captured.width == 1920);
++                REQUIRE(captured.height == 1080);
++                REQUIRE(captured.outputGridSize == VK_OPTICAL_FLOW_GRID_SIZE_2X2_BIT_NV);
++                REQUIRE(captured.hintGridSize == VK_OPTICAL_FLOW_GRID_SIZE_8X8_BIT_NV);
++                REQUIRE(captured.flowVectorFormat == VK_FORMAT_R16G16_SINT);
++                REQUIRE(captured.costFormat == VK_FORMAT_R8_UINT);
++                REQUIRE(captured.imageFormat == VK_FORMAT_R8_UNORM);
++                REQUIRE(captured.performanceLevel == VK_OPTICAL_FLOW_PERFORMANCE_LEVEL_SLOW_NV);
++                REQUIRE(captured.flags == (VK_OPTICAL_FLOW_SESSION_CREATE_ENABLE_COST_BIT_NV | VK_OPTICAL_FLOW_SESSION_CREATE_BOTH_DIRECTIONS_BIT_NV | VK_OPTICAL_FLOW_SESSION_CREATE_ENABLE_GLOBAL_FLOW_BIT_NV | VK_OPTICAL_FLOW_SESSION_CREATE_ALLOW_REGIONS_BIT_NV | VK_OPTICAL_FLOW_SESSION_CREATE_ENABLE_HINT_BIT_NV));
++                REQUIRE(captured.pNext == nullptr);
++            }
++
++            SECTION("InitSession preserves private data and undefined flow vector format") {
++                struct TestPrivData {
++                    uint32_t size;
++                    uint32_t id;
++                    void* data;
++                };
++                uint32_t payload = 0x12345678;
++                TestPrivData priv{sizeof(payload), 7, &payload};
++
++                VkOpticalFlowSessionCreateInfoNV captured{};
++                VkOpticalFlowSessionCreatePrivateDataInfoNV capturedPriv{};
++                REQUIRE_CALL(*vkDevice, vkCreateOpticalFlowSessionNV(_, _, nullptr, _))
++                    .LR_SIDE_EFFECT(
++                        captured = *_2;
++                        if (_2->pNext)
++                            capturedPriv = *reinterpret_cast<const VkOpticalFlowSessionCreatePrivateDataInfoNV*>(_2->pNext);)
++                    .RETURN(VK_SUCCESS);
++
++                NV_OF_INIT_PARAMS initParams{};
++                initParams.width = 1280;
++                initParams.height = 720;
++                initParams.outGridSize = NV_OF_OUTPUT_VECTOR_GRID_SIZE_UNDEFINED;
++                initParams.perfLevel = NV_OF_PERF_LEVEL_FAST;
++                initParams.hPrivData = reinterpret_cast<NvOFPrivDataHandle>(&priv);
++                initParams.inputBufferFormat = NV_OF_BUFFER_FORMAT_ABGR8;
++
++                REQUIRE(functionList.nvOFInit(hOFInstance, &initParams) == NV_OF_SUCCESS);
++                REQUIRE(captured.outputGridSize == VK_OPTICAL_FLOW_GRID_SIZE_4X4_BIT_NV);
++                REQUIRE(captured.flowVectorFormat == VK_FORMAT_UNDEFINED);
++                REQUIRE(captured.costFormat == VK_FORMAT_UNDEFINED);
++                REQUIRE(captured.flags == 0);
++                REQUIRE(captured.imageFormat == VK_FORMAT_B8G8R8A8_UNORM);
++                REQUIRE(captured.performanceLevel == VK_OPTICAL_FLOW_PERFORMANCE_LEVEL_FAST_NV);
++                REQUIRE(captured.pNext != nullptr);
++                REQUIRE(capturedPriv.sType == VK_STRUCTURE_TYPE_OPTICAL_FLOW_SESSION_CREATE_PRIVATE_DATA_INFO_NV);
++                REQUIRE(capturedPriv.size == sizeof(payload));
++                REQUIRE(capturedPriv.id == 7);
++                REQUIRE(capturedPriv.pPrivateData == &payload);
++            }
++
++            REQUIRE(functionList.nvOFDestroy(hOFInstance) == NV_OF_SUCCESS);
++        }
+     }
+ }
+-- 
+2.53.0
+
