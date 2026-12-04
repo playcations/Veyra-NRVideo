@@ -2115,6 +2115,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
             AdaptiveFgGate adaptiveFgGate;bool adaptiveFgWas=false;int64_t nextAdaptiveFgLog=0;
             // Per-gap frame generation (VEYRA_FG_PER_GAP): pair counts by chosen multiplier.
             uint64_t perGapCounts[9]{};uint64_t perGapHitches=0;int64_t nextPerGapLog=0;
+            AdaptiveFgGate perGapNominalGate; // beat in whole refreshes, held 0.5 s
             static const double displayFgTestHz=[]{wchar_t v[16]{};return GetEnvironmentVariableW(L"VEYRA_TEST_DISPLAY_HZ",v,16)?std::clamp(_wtof(v),0.0,1000.0):0.0;}();
             // Live graph FG presents on a smoothed anchor (LiveArrivalSmoother).
             // VEYRA_TEST_LEGACY_LIVE_PACING=1 restores the callback anchor, the
@@ -4689,27 +4690,34 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                     }
                 }
                 // Per-gap frame generation for live streams (follow-up to PR #382).
-                // After duplicate removal a console game that slips below its target
-                // leaves gaps of 2, 3 or 4 display refreshes between real frames. The
-                // adaptive multiplier above averages the content rate over ~0.75 s, so a
-                // single 50/66 ms gap still gets one generated frame and freezes for a
-                // refresh or two. Here every pair gets the multiplier that fills its own
-                // gap at the display cadence: 33 ms -> 2X, 50 ms -> 3X, 66 ms -> 4X at
-                // 60 Hz. The chosen multiplier is the ceiling (the graph is built for it).
-                // Gaps longer than VEYRA_FG_PER_GAP_MAX_MS (default 55) are hitches and
-                // keep 2X. Only the per-pair multiplier changes, so the FG cost model is
-                // not reset on every switch (that reset exists for user changes).
+                // After duplicate removal, real frames arrive a whole number of display
+                // refreshes apart, and a game that slips leaves longer gaps than its normal
+                // beat. The adaptive multiplier above averages the content rate over ~0.75 s,
+                // so a single long gap still froze. Here every pair is filled to the display
+                // cadence on its own: gap/refresh slots, so at 60 Hz a 30 FPS game gets 2X on
+                // 33 ms, 3X on 50 ms, 4X on 66 ms, and a 60 FPS game shows its real frames as
+                // they are (16.7 ms: no generated frame, DLSS history is only seeded) and gets
+                // 2X on a 33 ms slip. The game's own beat (nominal) is the measured content
+                // rate snapped to whole refreshes and held 0.5 s, so 30 and 60 FPS games (and
+                // 20/40 on other refreshes) both work. Pairs are presented on that beat (see
+                // perGapNominal100ns), so a gap up to one refresh longer than the beat fits
+                // without extra delay. Longer gaps are hitches and keep 2X; the limit is
+                // VEYRA_FG_PER_GAP_MAX_MS if set, else beat + one refresh + 5 ms. The chosen
+                // multiplier is the ceiling (the graph is built for it). Only the per-pair
+                // multiplier changes, so the FG cost model is not reset on each switch.
                 // VEYRA_FG_PER_GAP=1 enables it; it needs duplicate removal (content Auto).
                 static const bool perGapFgEnabled=GetEnvironmentVariableW(L"VEYRA_FG_PER_GAP",nullptr,0)>0;
-                static const int64_t perGapMax100ns=[]{
+                static const int64_t perGapMaxOverride100ns=[]{
                     wchar_t v[32]{};
                     const auto n=GetEnvironmentVariableW(L"VEYRA_FG_PER_GAP_MAX_MS",v,32);
-                    const double ms=n>0&&n<32?std::wcstod(v,nullptr):55.0;
-                    return int64_t(std::clamp(std::isfinite(ms)?ms:55.0,20.0,120.0)*10000.0);
+                    if(n==0||n>=32)return int64_t(0);
+                    const double ms=std::wcstod(v,nullptr);
+                    return std::isfinite(ms)&&ms>0?int64_t(std::clamp(ms,10.0,120.0)*10000.0):int64_t(0);
                 }();
-                // Content interval the per-gap pairs are timed against (two display refreshes:
-                // a 30 FPS game on 60 Hz). 0 when per-gap is off.
+                // The game's beat the per-gap pairs are presented on; 0 when per-gap is off.
                 int64_t perGapNominal100ns=0;
+                // This pair is one refresh long: show B as it is (no generated frame).
+                bool perGapPassThrough=false;
                 const bool perGapFg=perGapFgEnabled&&options.fg&&!isImage&&isStream&&dedupActive&&!adaptiveFg&&
                     options.fgMultiplier>2&&!presentSinkFrameGeneration(options.settings.frameGenerationBackend);
                 if(perGapFg){
@@ -4717,21 +4725,35 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                     const double target=presentationEffective.outputRate==OutputRateMode::Custom&&std::isfinite(presentationEffective.customFps)&&
                         presentationEffective.customFps>0?presentationEffective.customFps:refresh;
                     const int64_t gap=pkt.duration.isUnknown()?0:pkt.duration.to100ns();
-                    unsigned chosen=2;
-                    if(target>0.01&&gap>0&&gap<=perGapMax100ns){
-                        const auto slots=std::llround(double(gap)*target/1e7);
-                        chosen=unsigned(std::clamp<long long>(slots,2,(long long)options.fgMultiplier));
-                        while(chosen>2&&!displayFgMultiplierSelectable(options.settings.frameGenerationBackend,chosen))--chosen;
-                    }else if(gap>perGapMax100ns)++perGapHitches;
-                    previewFgMultiplier=chosen;
-                    if(target>0.01)perGapNominal100ns=int64_t(std::llround(2e7/target));
-                    ++perGapCounts[std::min<unsigned>(chosen,8)];
                     const auto now100=host100ns();
+                    unsigned chosen=2;
+                    int64_t maxGap=0;
+                    if(target>0.01){
+                        const double period=1e7/target;
+                        // Beat in whole refreshes: 1 for a 60 FPS game at 60 Hz, 2 for 30 FPS.
+                        // Unknown while duplicate removal is still measuring: assume 2.
+                        const unsigned beat=pairContentFps>0.01?
+                            unsigned(std::clamp<long long>(std::llround(target/pairContentFps),1,4)):2u;
+                        const unsigned held=perGapNominalGate.update(beat,now100);
+                        perGapNominal100ns=int64_t(std::llround(period*double(held)));
+                        maxGap=perGapMaxOverride100ns>0?perGapMaxOverride100ns:
+                            perGapNominal100ns+int64_t(std::llround(period))+50000;
+                        if(gap>0&&gap<=maxGap){
+                            const auto slots=std::llround(double(gap)/period);
+                            if(slots<=1){perGapPassThrough=true;chosen=2;}
+                            else{
+                                chosen=unsigned(std::clamp<long long>(slots,2,(long long)options.fgMultiplier));
+                                while(chosen>2&&!displayFgMultiplierSelectable(options.settings.frameGenerationBackend,chosen))--chosen;
+                            }
+                        }else if(gap>maxGap)++perGapHitches;
+                    }
+                    previewFgMultiplier=chosen;
+                    ++perGapCounts[perGapPassThrough?1:std::min<unsigned>(chosen,8)];
                     if(now100>=nextPerGapLog){nextPerGapLog=now100+50000000;
-                        veyra::log::info("per-gap-fg",std::format("revision={} backend={} ceiling={}X targetFps={:.2f} lastGapMs={:.2f} lastChosen={}X pairs2x={} pairs3x={} pairs4x={} pairs5x+={} hitches={} maxGapMs={:.1f}",
-                            options.settings.revision,frameGenerationBackendName(options.settings.frameGenerationBackend),options.fgMultiplier,target,
-                            double(gap)/1e4,chosen,perGapCounts[2],perGapCounts[3],perGapCounts[4],perGapCounts[5]+perGapCounts[6]+perGapCounts[7]+perGapCounts[8],
-                            perGapHitches,double(perGapMax100ns)/1e4));}
+                        veyra::log::info("per-gap-fg",std::format("revision={} backend={} ceiling={}X targetFps={:.2f} contentFps={:.2f} beatMs={:.2f} maxGapMs={:.1f} lastGapMs={:.2f} lastChosen={} pairs1x={} pairs2x={} pairs3x={} pairs4x={} pairs5x+={} hitches={}",
+                            options.settings.revision,frameGenerationBackendName(options.settings.frameGenerationBackend),options.fgMultiplier,target,pairContentFps,
+                            double(perGapNominal100ns)/1e4,double(maxGap)/1e4,double(gap)/1e4,perGapPassThrough?std::string("1X"):std::format("{}X",chosen),
+                            perGapCounts[1],perGapCounts[2],perGapCounts[3],perGapCounts[4],perGapCounts[5]+perGapCounts[6]+perGapCounts[7]+perGapCounts[8],perGapHitches));}
                 }
                 if(previewFgMultiplier!=lastPreviewFgMultiplier){
                     lastPreviewFgMultiplier=previewFgMultiplier;
@@ -4964,7 +4986,8 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                         // pair: later refreshes span one hold interval and keep their FG (a still
                         // is never "zero compute"; comparing with the nominal beat instead skipped
                         // every refresh of a still that had no learned beat).
-                        const bool stretchedHold=dedupHoldInterval100ns>0&&batch.b100ns-batch.a100ns>dedupHoldInterval100ns*5/4;
+                        // Per-gap one-refresh pair: like a held still, no FG and not a rejection.
+                        const bool stretchedHold=(dedupHoldInterval100ns>0&&batch.b100ns-batch.a100ns>dedupHoldInterval100ns*5/4)||perGapPassThrough;
                         // Allow enforceAdmissionFloor during warmingHistory too (bounded by phaseLimit)
                         // so a low learned phase cannot permanently reject history reseeds (#481),
                         // while keeping steady-state pairLatency.observe restricted to !warmingHistory.
@@ -5139,6 +5162,13 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                         if(decision==pipeline::EnhanceGraph::FgDecision::Skip&&!admitted&&!dryRun&&!stretchedHold&&!held&&!warmingHistory&&!historyReset&&
                            options.settings.frameGenerationBackend!=FrameGenerationBackend::Vfg&&options.settings.frameGenerationBackend!=FrameGenerationBackend::AmdVfg&&options.settings.frameGenerationBackend!=FrameGenerationBackend::Rife&&
                            !legacyRejectionHold&&fgBudget.canAdmit(now,deadline,elapsed,presentP95,true,captureQueuedGpuMs)){
+                            decision=pipeline::EnhanceGraph::FgDecision::Seed;seeded=true;
+                        }
+                        // Keep DLSS history continuous across per-gap one-refresh pairs, so the
+                        // next longer gap can generate at once instead of reseeding.
+                        if(perGapPassThrough&&decision==pipeline::EnhanceGraph::FgDecision::Skip&&!historyReset&&
+                           options.settings.frameGenerationBackend!=FrameGenerationBackend::Vfg&&options.settings.frameGenerationBackend!=FrameGenerationBackend::AmdVfg&&
+                           options.settings.frameGenerationBackend!=FrameGenerationBackend::Rife){
                             decision=pipeline::EnhanceGraph::FgDecision::Seed;seeded=true;
                         }
                         {
