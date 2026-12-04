@@ -86,6 +86,7 @@
 #include <limits>
 #include <new>
 #include <cmath>
+#include <cwchar>
 #include <deque>
 #include <algorithm>
 #include <utility>
@@ -2112,6 +2113,8 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
             // Adaptive multiplier (AdaptiveFgMultiplier.h, from PushFPS): per-pair multiplier from
             // the measured content rate, the configured one being the ceiling.
             AdaptiveFgGate adaptiveFgGate;bool adaptiveFgWas=false;int64_t nextAdaptiveFgLog=0;
+            // Per-gap frame generation (VEYRA_FG_PER_GAP): pair counts by chosen multiplier.
+            uint64_t perGapCounts[9]{};uint64_t perGapHitches=0;int64_t nextPerGapLog=0;
             static const double displayFgTestHz=[]{wchar_t v[16]{};return GetEnvironmentVariableW(L"VEYRA_TEST_DISPLAY_HZ",v,16)?std::clamp(_wtof(v),0.0,1000.0):0.0;}();
             // Live graph FG presents on a smoothed anchor (LiveArrivalSmoother).
             // VEYRA_TEST_LEGACY_LIVE_PACING=1 restores the callback anchor, the
@@ -4685,11 +4688,54 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                         previewFgMultiplier=std::clamp(needed,2u,options.fgMultiplier);
                     }
                 }
+                // Per-gap frame generation for live streams (follow-up to PR #382).
+                // After duplicate removal a console game that slips below its target
+                // leaves gaps of 2, 3 or 4 display refreshes between real frames. The
+                // adaptive multiplier above averages the content rate over ~0.75 s, so a
+                // single 50/66 ms gap still gets one generated frame and freezes for a
+                // refresh or two. Here every pair gets the multiplier that fills its own
+                // gap at the display cadence: 33 ms -> 2X, 50 ms -> 3X, 66 ms -> 4X at
+                // 60 Hz. The chosen multiplier is the ceiling (the graph is built for it).
+                // Gaps longer than VEYRA_FG_PER_GAP_MAX_MS (default 55) are hitches and
+                // keep 2X. Only the per-pair multiplier changes, so the FG cost model is
+                // not reset on every switch (that reset exists for user changes).
+                // VEYRA_FG_PER_GAP=1 enables it; it needs duplicate removal (content Auto).
+                static const bool perGapFgEnabled=GetEnvironmentVariableW(L"VEYRA_FG_PER_GAP",nullptr,0)>0;
+                static const int64_t perGapMax100ns=[]{
+                    wchar_t v[32]{};
+                    const auto n=GetEnvironmentVariableW(L"VEYRA_FG_PER_GAP_MAX_MS",v,32);
+                    const double ms=n>0&&n<32?std::wcstod(v,nullptr):55.0;
+                    return int64_t(std::clamp(std::isfinite(ms)?ms:55.0,20.0,120.0)*10000.0);
+                }();
+                const bool perGapFg=perGapFgEnabled&&options.fg&&!isImage&&isStream&&dedupActive&&!adaptiveFg&&
+                    options.fgMultiplier>2&&!presentSinkFrameGeneration(options.settings.frameGenerationBackend);
+                if(perGapFg){
+                    const double refresh=displayFgTestHz>0?displayFgTestHz:presenter->displayRefreshHz();
+                    const double target=presentationEffective.outputRate==OutputRateMode::Custom&&std::isfinite(presentationEffective.customFps)&&
+                        presentationEffective.customFps>0?presentationEffective.customFps:refresh;
+                    const int64_t gap=pkt.duration.isUnknown()?0:pkt.duration.to100ns();
+                    unsigned chosen=2;
+                    if(target>0.01&&gap>0&&gap<=perGapMax100ns){
+                        const auto slots=std::llround(double(gap)*target/1e7);
+                        chosen=unsigned(std::clamp<long long>(slots,2,(long long)options.fgMultiplier));
+                        while(chosen>2&&!displayFgMultiplierSelectable(options.settings.frameGenerationBackend,chosen))--chosen;
+                    }else if(gap>perGapMax100ns)++perGapHitches;
+                    previewFgMultiplier=chosen;
+                    ++perGapCounts[std::min<unsigned>(chosen,8)];
+                    const auto now100=host100ns();
+                    if(now100>=nextPerGapLog){nextPerGapLog=now100+50000000;
+                        veyra::log::info("per-gap-fg",std::format("revision={} backend={} ceiling={}X targetFps={:.2f} lastGapMs={:.2f} lastChosen={}X pairs2x={} pairs3x={} pairs4x={} pairs5x+={} hitches={} maxGapMs={:.1f}",
+                            options.settings.revision,frameGenerationBackendName(options.settings.frameGenerationBackend),options.fgMultiplier,target,
+                            double(gap)/1e4,chosen,perGapCounts[2],perGapCounts[3],perGapCounts[4],perGapCounts[5]+perGapCounts[6]+perGapCounts[7]+perGapCounts[8],
+                            perGapHitches,double(perGapMax100ns)/1e4));}
+                }
                 if(previewFgMultiplier!=lastPreviewFgMultiplier){
                     lastPreviewFgMultiplier=previewFgMultiplier;
-                    fgBudget.reset();recentNominal.reset();phaseHysteresis.reset();vfgOverload.reset();vfgCostSettling.reset();
-                    vfgChosenFgMs=vfgFastFgMs=vfgMixedFgMs=0;vfgChosenAt=0;
-                    clearFullTierBackoff();clearFgStepState();resetDisplayLock();
+                    if(!perGapFg){
+                        fgBudget.reset();recentNominal.reset();phaseHysteresis.reset();vfgOverload.reset();vfgCostSettling.reset();
+                        vfgChosenFgMs=vfgFastFgMs=vfgMixedFgMs=0;vfgChosenAt=0;
+                        clearFullTierBackoff();clearFgStepState();resetDisplayLock();
+                    }
                 }
                 // Live output hint: the panel cannot show more than one new picture
                 // per refresh, so suggest a multiplier that fits (DisplayFgBudget.h).
