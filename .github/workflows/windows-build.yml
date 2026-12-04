@@ -205,6 +205,24 @@ jobs:
             }
           }
           Copy-Item "$env:VCToolsRedistDir\x64\Microsoft.VC143.CRT\*.dll" $stage
+          # find_package(OpenSSL) resolves to the runner's shared OpenSSL; ship the DLLs it linked against.
+          $sslInclude = (Select-String -Path C:\b\CMakeCache.txt -Pattern '^OPENSSL_INCLUDE_DIR:PATH=(.+)$').Matches |
+            Select-Object -First 1 | ForEach-Object { $_.Groups[1].Value }
+          if ($sslInclude) {
+            $sslRoot = Split-Path $sslInclude
+            foreach ($dll in 'libcrypto-3-x64.dll', 'libssl-3-x64.dll') {
+              $hit = Get-ChildItem $sslRoot -Recurse -File -Filter $dll -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($hit) { Copy-Item $hit.FullName $stage; Write-Host "OpenSSL runtime: $($hit.FullName)" }
+            }
+          }
+          # Every non-system DLL veyra_qml_ui.exe imports must be in the package.
+          $deps = dumpbin /nologo /dependents "$stage\veyra_qml_ui.exe" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '\.dll$' }
+          $missing = $deps | Where-Object {
+            $_ -notmatch '^(api-ms-|ext-ms-)' -and
+            !(Test-Path -LiteralPath (Join-Path $stage $_)) -and
+            !(Test-Path -LiteralPath (Join-Path "$env:SystemRoot\System32" $_))
+          }
+          if ($missing) { throw "Package is missing DLLs imported by veyra_qml_ui.exe: $($missing -join ', ')" }
           foreach ($f in 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md', 'README_EN.md') { Copy-Item $f $stage }
           @'
           Veyra Windows CI build for development testing.
