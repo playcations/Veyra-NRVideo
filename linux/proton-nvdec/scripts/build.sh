@@ -4,7 +4,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DEPS_ROOT="${DEPS_ROOT:-/opt/veyra-nvdec}"
-VEYRA_DIR="${VEYRA_DIR:-/opt/steam-headless/v2/home/Applications/Veyra-2.2.0/versions/2.2.1}"
+VEYRA_ROOT="${VEYRA_ROOT:-/opt/steam-headless/v2/home/Applications/Veyra-2.2.0}"
+if [[ -z "${VEYRA_DIR:-}" ]]; then
+    VEYRA_VER="$(tr -d '\r\n ' < "${VEYRA_ROOT}/current-version.txt" 2>/dev/null || echo 2.2.3)"
+    VEYRA_DIR="${VEYRA_ROOT}/versions/${VEYRA_VER}"
+fi
 FFMPEG_HEADERS="${FFMPEG_HEADERS:-${DEPS_ROOT}/third_party/ffmpeg-n9.0.1}"
 NV_CODEC_HEADERS="${NV_CODEC_HEADERS:-${DEPS_ROOT}/third_party/nv-codec-headers/include}"
 OUT_DIR="${OUT_DIR:-${ROOT}/build}"
