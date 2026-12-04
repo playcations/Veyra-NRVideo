@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PFX="/home/steamheadless/.local/share/Steam/steamapps/compatdata/3515497427/pfx"
+WINESERVER="/home/steamheadless/.local/share/Steam/steamapps/common/Proton 11.0/files/bin/wineserver"
+
+# Ask Veyra to exit gracefully first so it cleanly disconnects PS5 Remote Play.
+if pgrep -f 'veyra_qml_ui[.]exe' >/dev/null 2>&1; then
+    pkill -TERM -f 'veyra_qml_ui[.]exe' 2>/dev/null || true
+    for _ in {1..15}; do
+        pgrep -f 'veyra_qml_ui[.]exe' >/dev/null 2>&1 || break
+        sleep 0.2
+    done
+fi
+
+# Tear down the Proton wineserver + helper processes so nothing lingers on the GPU.
+if [[ -x "$WINESERVER" && -d "$PFX" ]]; then
+    WINEPREFIX="$PFX" "$WINESERVER" -k 2>/dev/null || true
+fi
+pkill -f 'veyra_qml_ui[.]exe' 2>/dev/null || true
+pkill -x winedevice.exe 2>/dev/null || true
+pkill -x xalia.exe 2>/dev/null || true
+exit 0

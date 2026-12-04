@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SUNSHINE_SESSION=0
+if [[ "${1:-}" == "--sunshine-session" ]]; then
+    SUNSHINE_SESSION=1
+fi
+START_TS="$(date +%s.%N)"
+
+# Local settings (e.g. VEYRA_PS5_HOST=<PS5 LAN address>) stay out of this script.
+if [[ -r "${HOME}/.config/veyra/console.env" ]]; then
+    set -a
+    source "${HOME}/.config/veyra/console.env"
+    set +a
+fi
+
+if [[ -r /run/steam-headless/session-environment ]]; then
+    set -a
+    source /run/steam-headless/session-environment
+    set +a
+fi
+
+# Steam Input captures the Sunshine DualSense even on the desktop and pops Steam
+# up on the PS button. Release it before starting/focusing Veyra (launching
+# Steam Big Picture later restarts Steam automatically via steam-headless-open-steam).
+if systemctl is-active --quiet steam-headless-steam.service 2>/dev/null; then
+    systemctl stop steam-headless-steam.service || true
+fi
+
+# Keep our patched dxvk-nvapi nvofapi64.dll in place across Steam Proton updates.
+PATCHED_NVOF="/home/steamheadless/.local/share/veyra/nvofapi64.dll"
+if [[ -f "$PATCHED_NVOF" ]]; then
+    for dst in \
+        "/home/steamheadless/.local/share/Steam/steamapps/common/Proton 11.0/files/lib/wine/nvapi/x86_64-windows/nvofapi64.dll" \
+        "/home/steamheadless/.local/share/Steam/steamapps/compatdata/3515497427/pfx/drive_c/windows/system32/nvofapi64.dll"; do
+        if [[ -d "$(dirname "$dst")" ]] && ! cmp -s "$PATCHED_NVOF" "$dst" 2>/dev/null; then
+            install -m 0755 "$PATCHED_NVOF" "$dst" 2>/dev/null || true
+        fi
+    done
+fi
+
+# Keep our NVDEC proxy + nvcuda/nvcuvid DLLs in place across Steam Proton and Veyra updates.
+NVDEC_SHARE="/home/steamheadless/.local/share/veyra"
+PFX_SYS32="/home/steamheadless/.local/share/Steam/steamapps/compatdata/3515497427/pfx/drive_c/windows/system32"
+for dll in nvcuda.dll nvcuvid.dll; do
+    if [[ -f "${NVDEC_SHARE}/${dll}" && -d "${PFX_SYS32}" ]]; then
+        if [[ -L "${PFX_SYS32}/${dll}" ]] || ! cmp -s "${NVDEC_SHARE}/${dll}" "${PFX_SYS32}/${dll}" 2>/dev/null; then
+            rm -f "${PFX_SYS32}/${dll}" 2>/dev/null || true
+            install -m 0755 "${NVDEC_SHARE}/${dll}" "${PFX_SYS32}/${dll}" 2>/dev/null || true
+        fi
+    fi
+done
+if [[ -f "${NVDEC_SHARE}/avcodec-63-nvdec.dll" ]]; then
+    VEYRA_VER="2.2.1"
+    if [[ -f "/home/steamheadless/Applications/Veyra-2.2.0/current-version.txt" ]]; then
+        VEYRA_VER="$(tr -d '\r\n ' < /home/steamheadless/Applications/Veyra-2.2.0/current-version.txt)"
+    fi
+    VEYRA_VER_DIR="/home/steamheadless/Applications/Veyra-2.2.0/versions/${VEYRA_VER}"
+    if [[ -f "${VEYRA_VER_DIR}/avcodec-63.dll" ]]; then
+        if [[ ! -f "${VEYRA_VER_DIR}/avcodec-63-orig.dll" ]] && ! grep -q "avcodec-63-orig" "${VEYRA_VER_DIR}/avcodec-63.dll" 2>/dev/null; then
+            cp -a "${VEYRA_VER_DIR}/avcodec-63.dll" "${VEYRA_VER_DIR}/avcodec-63-orig.dll" 2>/dev/null || true
+        fi
+        if [[ -f "${VEYRA_VER_DIR}/avcodec-63-orig.dll" ]] && ! cmp -s "${NVDEC_SHARE}/avcodec-63-nvdec.dll" "${VEYRA_VER_DIR}/avcodec-63.dll" 2>/dev/null; then
+            install -m 0755 "${NVDEC_SHARE}/avcodec-63-nvdec.dll" "${VEYRA_VER_DIR}/avcodec-63.dll" 2>/dev/null || true
+        fi
+    fi
+fi
+
+# Reuse the existing window instead of starting a second Remote Play client.
+# If Veyra is sitting idle on the home screen while the PS5 went into Rest Mode
+# (620 Server Standby), restart it so autoResume + ps5AutoWake wakes and connects.
+if [[ -n "${VEYRA_PS5_HOST:-}" ]] && pgrep -f 'veyra_qml_ui[.]exe' >/dev/null; then
+    if VEYRA_PS5_HOST="$VEYRA_PS5_HOST" python3 -c "import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(0.5); s.sendto(b'SRCH * HTTP/1.1\ndevice-discovery-protocol-version:00030010\n',(__import__('os').environ['VEYRA_PS5_HOST'],9302)); d,_=s.recvfrom(1024); exit(0 if b'620 Server Standby' in d else 1)" 2>/dev/null; then
+        WINEPREFIX="/home/steamheadless/.local/share/Steam/steamapps/compatdata/3515497427/pfx"             "/home/steamheadless/.local/share/Steam/steamapps/common/Proton 11.0/files/bin/wineserver" -k 2>/dev/null || true
+        sleep 1
+    fi
+fi
+
+# Self-heal the virtual 4-channel DualSense haptics sink and lock all 4 channels to 100%.
+if command -v pactl >/dev/null 2>&1 && ! pactl list sinks short 2>/dev/null | awk '{print $2}' | grep -qx sink-dualsense-haptics; then
+    pactl load-module module-null-sink         sink_name=sink-dualsense-haptics         rate=48000         channels=4         channel_map=front-left,front-right,rear-left,rear-right         sink_properties="device.description=DualSense_Wireless_Controller node.description=DualSense_Wireless_Controller priority.session=0"         >/dev/null 2>&1 || true
+fi
+if command -v pw-dump >/dev/null 2>&1 && command -v pw-cli >/dev/null 2>&1; then
+    DS_NODE_ID="$(pw-dump 2>/dev/null | python3 -c "import json,sys
+for o in json.load(sys.stdin):
+    if o.get('info',{}).get('props',{}).get('node.name')=='sink-dualsense-haptics':
+        print(o['id']); break" 2>/dev/null || true)"
+    if [[ -n "${DS_NODE_ID}" ]]; then
+        pw-cli set-param "${DS_NODE_ID}" Props "{ channelVolumes = [ 1.0, 1.0, 1.0, 1.0 ], mute = false }" >/dev/null 2>&1 || true
+    fi
+fi
+
+if ! pgrep -f 'veyra_qml_ui[.]exe' >/dev/null; then
+    WINEPREFIX="/home/steamheadless/.local/share/Steam/steamapps/compatdata/3515497427/pfx" \
+        "/home/steamheadless/.local/share/Steam/steamapps/common/Proton 11.0/files/bin/wineserver" -k 2>/dev/null || true
+    pkill -x winedevice.exe 2>/dev/null || true
+    pkill -x xalia.exe 2>/dev/null || true
+    export STEAM_COMPAT_DATA_PATH="/home/steamheadless/.local/share/Steam/steamapps/compatdata/3515497427"
+    export STEAM_COMPAT_CLIENT_INSTALL_PATH="/home/steamheadless/.local/share/Steam"
+    export SteamAppId="3515497427"
+    export SteamGameId="15098946478170701824"
+    export PROTON_ENABLE_HIDRAW="0x054C/0x0CE6,0x054C/0x0DF2,0x054C/0x09CC,0x054C/0x05C4"
+    export PROTON_USE_XALIA="0"
+    export SDL_GAMECONTROLLER_IGNORE_DEVICES="0x28de/0x11ff"
+    export SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD="0"
+    export SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS="1"
+    export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+${WINEDLLOVERRIDES};}nvcuda=n;nvcuvid=n"
+    export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu:/usr/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+    export VEYRA_NVDEC="${VEYRA_NVDEC:-1}"
+    export VEYRA_NVDEC_LOG="${VEYRA_NVDEC_LOG:-1}"
+    nohup "/home/steamheadless/.local/share/Steam/steamapps/common/Proton 11.0/proton" \
+        waitforexitandrun "/home/steamheadless/Applications/Veyra-2.2.0/Veyra.exe" \
+        >/home/steamheadless/.local/state/veyra/launcher.log 2>&1 </dev/null &
+fi
+
+if [[ "$SUNSHINE_SESSION" == "1" ]]; then
+    python3 /home/steamheadless/.local/bin/veyra-focus.py >/dev/null 2>&1 &
+    exec python3 /home/steamheadless/.local/bin/veyra-session-watch.py --start-ts "$START_TS"
+fi
+
+exec python3 /home/steamheadless/.local/bin/veyra-focus.py

@@ -2,6 +2,7 @@
 import ctypes as c
 import sys
 import time
+import calendar
 
 x = c.CDLL('libX11.so.6')
 x.XOpenDisplay.argtypes = [c.c_char_p]
@@ -37,6 +38,70 @@ class ClientMessage(c.Structure):
 
 class Event(c.Union):
     _fields_ = [('client', ClientMessage), ('padding', c.c_long * 24)]
+
+LOG = '/home/steamheadless/Applications/Veyra-2.2.0/logs/veyra-qml.log'
+START = time.time()
+
+
+def log_since_start():
+    """Veyra log lines written after this helper started (survives rotation)."""
+    import os
+    try:
+        if os.path.getmtime(LOG) < START - 5:
+            return []
+        with open(LOG, errors='replace') as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            stamp = calendar.timegm(time.strptime(line[:19], '%Y-%m-%dT%H:%M:%S'))
+        except ValueError:
+            continue
+        if stamp >= START - 5:
+            out.append(line)
+    return out
+
+
+def press(wid, keysym):
+    test = c.CDLL('libXtst.so.6')
+    test.XTestFakeKeyEvent.argtypes = [c.c_void_p, c.c_uint, c.c_int, c.c_ulong]
+    x.XSetInputFocus(display, wid, 2, 0)
+    key = x.XKeysymToKeycode(display, keysym)
+    test.XTestFakeKeyEvent(display, key, 1, 0)
+    x.XFlush(display)
+    time.sleep(0.05)
+    test.XTestFakeKeyEvent(display, key, 0, 0)
+    x.XFlush(display)
+
+
+def ensure_fullscreen(wid):
+    """Veyra draws fullscreen itself and never sets _NET_WM_STATE_FULLSCREEN, so
+    its own log is the only reliable state. Wait for the live stream page (its
+    startup toggles fullscreen on and straight back off), then press Veyra's
+    configured fullscreen shortcut (F) only while the last state is off."""
+    deadline = time.monotonic() + 45
+    live_at = None
+    attempts = 0
+    while time.monotonic() < deadline:
+        lines = log_since_start()
+        if live_at is None and any('control window visible=true' in l or '[remoteplay] session started' in l
+                                   for l in lines):
+            live_at = time.monotonic()
+        if live_at is not None and time.monotonic() - live_at >= 2.5:
+            states = [l for l in lines if '[ui-fullscreen] enabled=' in l]
+            if states and states[-1].rstrip().endswith('enabled=true'):
+                return True
+            if attempts >= 3:
+                return False
+            press(wid, 0x66)  # 'f' - Veyra's default fullscreen shortcut
+            attempts += 1
+            time.sleep(1.5)
+            continue
+        time.sleep(0.5)
+    return False
+
 
 display = x.XOpenDisplay(None)
 if not display:
@@ -97,44 +162,16 @@ try:
             wid = found[-1]
             message(wid, b'_NET_WM_STATE', 0,
                     x.XInternAtom(display, b'_NET_WM_STATE_HIDDEN', 0), 0, 2)
-            message(wid, b'_NET_WM_STATE', 1,
-                    x.XInternAtom(display, b'_NET_WM_STATE_FULLSCREEN', 0), 0, 2)
             message(wid, b'_NET_ACTIVE_WINDOW', 2, 0, 0)
             x.XFlush(display)
             time.sleep(0.3)
             fullscreen = x.XInternAtom(display, b'_NET_WM_STATE_FULLSCREEN', 0)
             # Veyra owns fullscreen itself and can override a compositor-only
             # request. Use its configured default F shortcut when necessary.
-            if fullscreen not in property_values(wid, b'_NET_WM_STATE'):
-                if property_values(root, b'_NET_ACTIVE_WINDOW') != [wid]:
-                    sys.exit('Veyra could not receive focus')
-                test = c.CDLL('libXtst.so.6')
-                test.XTestFakeKeyEvent.argtypes = [c.c_void_p, c.c_uint, c.c_int, c.c_ulong]
-                x.XSetInputFocus(display, wid, 2, 0)
-                key = x.XKeysymToKeycode(display, 0xFFC8)  # F11
-                test.XTestFakeKeyEvent(display, key, 1, 0)
-                x.XFlush(display)
-                time.sleep(0.05)
-                test.XTestFakeKeyEvent(display, key, 0, 0)
-                x.XFlush(display)
-                time.sleep(0.5)
             # Focus is maintained in-process by our Qt6Gui!QGuiApplication::focusWindow()
             # IAT hook in avcodec-63.dll (no synthetic mouse click needed).
             x.XSetInputFocus(display, wid, 2, 0)
             x.XFlush(display)
-            if fullscreen not in property_values(wid, b'_NET_WM_STATE'):
-                if property_values(root, b'_NET_ACTIVE_WINDOW') != [wid]:
-                    sys.exit('Veyra could not receive focus')
-                test = c.CDLL('libXtst.so.6')
-                test.XTestFakeKeyEvent.argtypes = [c.c_void_p, c.c_uint, c.c_int, c.c_ulong]
-                x.XSetInputFocus(display, wid, 2, 0)
-                key = x.XKeysymToKeycode(display, 0xFFC8)  # F11
-                test.XTestFakeKeyEvent(display, key, 1, 0)
-                x.XFlush(display)
-                time.sleep(0.05)
-                test.XTestFakeKeyEvent(display, key, 0, 0)
-                x.XFlush(display)
-                time.sleep(0.5)
             # Wine/Qt on Xwayland can drop WM_ACTIVATE (active=false) on fullscreen
             # transition even when _NET_ACTIVE_WINDOW matches; a center click ensures
             # Veyra's Qt/SDL focus state becomes active=true so PS5 controller input forwards.
@@ -150,16 +187,17 @@ try:
             screen = x.XDefaultScreen(display)
             cx = x.XDisplayWidth(display, screen) // 2
             cy = x.XDisplayHeight(display, screen) // 2
+            # Click only once the live stream page is up. A click while the home
+            # page is showing lands on a home card (2.2.2: the Moonlight card),
+            # which opens a dialog over the stream.
+            ready = ensure_fullscreen(wid)
             test.XTestFakeMotionEvent(display, -1, cx, cy, 0)
             test.XTestFakeButtonEvent(display, 1, 1, 0)
             x.XFlush(display)
             time.sleep(0.05)
             test.XTestFakeButtonEvent(display, 1, 0, 0)
             x.XFlush(display)
-            if fullscreen not in property_values(wid, b'_NET_WM_STATE'):
-                print('Veyra focused; fullscreen will be available during playback')
-            else:
-                print('Veyra fullscreen window ready')
+            print('Veyra fullscreen window ready' if ready else 'Veyra focused; fullscreen could not be confirmed')
             break
         time.sleep(0.25)
     else:
