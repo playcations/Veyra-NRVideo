@@ -157,14 +157,11 @@ jobs:
             opus:x64-windows-static openssl:x64-windows-static json-c:x64-windows-static `
             libevent:x64-windows-static miniupnpc:x64-windows-static sdl3:x64-windows-static `
             protobuf:x64-windows pkgconf:x64-windows
-          $protoc = Get-ChildItem C:\v\installed\x64-windows\tools\protobuf -Filter protoc*.exe | Select-Object -First 1
+          $protoc = Get-Item C:\v\installed\x64-windows\tools\protobuf\protoc.exe -ErrorAction SilentlyContinue
           $pkgconf = Get-ChildItem C:\v\installed\x64-windows\tools\pkgconf -Filter pkgconf.exe | Select-Object -First 1
           if (-not $protoc -or -not $pkgconf) { throw 'protoc or pkgconf missing' }
           "RP_PROTOC=$($protoc.FullName)" >> $env:GITHUB_ENV
           "RP_PKGCONF=$($pkgconf.FullName)" >> $env:GITHUB_ENV
-          # nanopb's generator runs protoc through the Python protobuf runtime of the same release.
-          $protobufVersion = ((C:\v\vcpkg.exe list --classic protobuf) -match '^protobuf:x64-windows' | Select-Object -First 1) -replace '^\S+\s+(\d+\.\d+)\..*$','$1'
-          python -m pip install --disable-pip-version-check -q "protobuf~=$protobufVersion.0"
 
       - name: Save Remote Play dependency cache
         if: steps.rp-cache.outputs.cache-hit != 'true'
@@ -172,6 +169,15 @@ jobs:
         with:
           path: C:\vcache-rp
           key: vcpkg-rp-${{ env.VCPKG_COMMIT }}-v1
+
+      - name: Python protobuf runtime matching protoc (nanopb generator)
+        run: |
+          # protoc 33.x pairs with the Python protobuf 6.33.x runtime.
+          $protocVersion = (& $env:RP_PROTOC --version) -replace '^libprotoc\s+',''
+          $major, $minor = $protocVersion.Split('.')[0..1]
+          if ($major -notmatch '^\d+$') { throw "unexpected protoc version '$protocVersion'" }
+          python -m pip install --disable-pip-version-check -q "protobuf~=6.$major.0"
+          python -c "import google.protobuf as p; print('python protobuf', p.__version__)"
 
       - name: Stage the pinned, patched chiaki-ng (verified like the release build)
         run: |
