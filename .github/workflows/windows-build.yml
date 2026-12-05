@@ -137,6 +137,64 @@ jobs:
           path: C:\vcache
           key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.OVERLAY_HASH }}-v1
 
+      - name: Restore Remote Play dependency cache
+        id: rp-cache
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: C:\vcache-rp
+          key: vcpkg-rp-${{ env.VCPKG_COMMIT }}-v1
+
+      - name: Build PS5 Remote Play dependencies (static, as the release build)
+        env:
+          VCPKG_BINARY_SOURCES: clear;files,C:\vcache-rp,readwrite
+          VCPKG_DISABLE_METRICS: '1'
+        run: |
+          New-Item -ItemType Directory -Force C:\vcache-rp | Out-Null
+          # scripts/remoteplay/dependency-lock.json: Opus, OpenSSL, nanopb/protobuf tooling,
+          # json-c, libevent, miniupnpc, SDL3 3.4.14 static. curl, nanopb, Jerasure and
+          # gf-complete come from Chiaki's own pinned submodules.
+          C:\v\vcpkg.exe install --classic --clean-after-build `
+            opus:x64-windows-static openssl:x64-windows-static json-c:x64-windows-static `
+            libevent:x64-windows-static miniupnpc:x64-windows-static sdl3:x64-windows-static `
+            protobuf:x64-windows pkgconf:x64-windows
+          $protoc = Get-ChildItem C:\v\installed\x64-windows\tools\protobuf -Filter protoc*.exe | Select-Object -First 1
+          $pkgconf = Get-ChildItem C:\v\installed\x64-windows\tools\pkgconf -Filter pkgconf.exe | Select-Object -First 1
+          if (-not $protoc -or -not $pkgconf) { throw 'protoc or pkgconf missing' }
+          "RP_PROTOC=$($protoc.FullName)" >> $env:GITHUB_ENV
+          "RP_PKGCONF=$($pkgconf.FullName)" >> $env:GITHUB_ENV
+          # nanopb's generator runs protoc through the Python protobuf runtime of the same release.
+          $protobufVersion = ((C:\v\vcpkg.exe list --classic protobuf) -match '^protobuf:x64-windows' | Select-Object -First 1) -replace '^\S+\s+(\d+\.\d+)\..*$','$1'
+          python -m pip install --disable-pip-version-check -q "protobuf~=$protobufVersion.0"
+
+      - name: Save Remote Play dependency cache
+        if: steps.rp-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: C:\vcache-rp
+          key: vcpkg-rp-${{ env.VCPKG_COMMIT }}-v1
+
+      - name: Stage the pinned, patched chiaki-ng (verified like the release build)
+        run: |
+          $lock = Get-Content scripts/remoteplay/dependency-lock.json -Raw | ConvertFrom-Json
+          $pin = $lock.chiaki_commit
+          # Byte-exact patch application: keep the pinned sources' own line endings.
+          git config --global core.autocrlf false
+          git init -q C:\chiaki-src
+          git -C C:\chiaki-src remote add origin $lock.chiaki_repository
+          git -C C:\chiaki-src fetch -q --filter=blob:none origin $pin
+          git -C C:\chiaki-src -c advice.detachedHead=false checkout -q $pin
+          git -C C:\chiaki-src submodule update -q --init --recursive
+          Copy-Item C:\chiaki-src C:\chiaki-stage -Recurse
+          # Apply exactly the patch list the verifier checks, in its order.
+          $patches = (Select-String -Path scripts/remoteplay/verify-chiaki-stage.py -Pattern '"(\d{4}-[^"]+\.patch)"' -AllMatches).Matches |
+            ForEach-Object { $_.Groups[1].Value }
+          if (-not $patches) { throw 'no Chiaki patches found' }
+          foreach ($p in $patches) {
+            git -C C:\chiaki-stage apply --whitespace=nowarn (Resolve-Path "scripts/remoteplay/patches/$p").Path
+            Write-Host "applied $p"
+          }
+          python scripts/remoteplay/verify-chiaki-stage.py --stage C:\chiaki-stage --clean C:\chiaki-src
+
       - name: Stage CUDA driver headers (native VFG and VFX SR)
         run: |
           # Headers only, from NVIDIA's PyPI wheel; without cuda.h both backends compile out.
@@ -144,8 +202,19 @@ jobs:
           if (-not (Test-Path C:\cuda-hdr\nvidia\cuda_runtime\include\cuda.h)) { throw 'cuda.h missing' }
 
       - name: Configure (preset x64-release)
+        env:
+          PKG_CONFIG_PATH: C:/v/installed/x64-windows-static/lib/pkgconfig
         run: |
+          # PS5 Remote Play as in scripts/build.ps1 -RemotePlay: the static prefix also
+          # supplies the static OpenSSL the release links (no OpenSSL DLL to ship).
           cmake --preset x64-release -B C:\b `
+            -DVEYRA_ENABLE_REMOTEPLAY=ON `
+            -DVEYRA_RP_CHIAKI_SOURCE_DIR=C:/chiaki-stage `
+            -DVEYRA_RP_CHIAKI_VERIFY_DIR=C:/chiaki-src `
+            "-DPROTOC=$env:RP_PROTOC" `
+            "-DPKG_CONFIG_EXECUTABLE=$env:RP_PKGCONF" `
+            -DOPENSSL_ROOT_DIR=C:/v/installed/x64-windows-static `
+            -DOPENSSL_USE_STATIC_LIBS=ON `
             -DVEYRA_BUILD_QML_UI=ON `
             -DVEYRA_ENABLE_EXPERIMENTAL_DLSSNR=ON `
             "-DVEYRA_DLSS_SDK_ROOT=$((Resolve-Path third_party_local/nvidia/DLSS_SDK_310.9.16).Path)" `
@@ -153,7 +222,9 @@ jobs:
             -DVEYRA_LIBASS_ROOT=C:/v/installed/x64-windows-static `
             -DVEYRA_LIBDOVI_ROOT=C:/dovi `
             -DVEYRA_CUDA_DRIVER_INCLUDE_DIR=C:/cuda-hdr/nvidia/cuda_runtime/include `
-            "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR"
+            "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR;C:/v/installed/x64-windows-static"
+          $cache = Get-Content C:\b\CMakeCache.txt
+          if (-not ($cache -match '^VEYRA_ENABLE_REMOTEPLAY:BOOL=ON$')) { throw 'Remote Play is not enabled in the configured build' }
 
       - name: Build veyra_qml_ui, virtual camera and shaders
         run: |
