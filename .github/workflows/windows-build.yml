@@ -185,12 +185,16 @@ jobs:
           $pin = $lock.chiaki_commit
           # Byte-exact patch application: keep the pinned sources' own line endings.
           git config --global core.autocrlf false
-          git init -q C:\chiaki-src
-          git -C C:\chiaki-src remote add origin $lock.chiaki_repository
-          git -C C:\chiaki-src fetch -q --filter=blob:none origin $pin
-          git -C C:\chiaki-src -c advice.detachedHead=false checkout -q $pin
-          git -C C:\chiaki-src submodule update -q --init --recursive
-          Copy-Item C:\chiaki-src C:\chiaki-stage -Recurse
+          # Two independent checkouts of the pin: the clean one the verifier compares
+          # against, and the stage that receives the patches. (A file copy of the tree
+          # fails on the repository's symlinks.)
+          foreach ($tree in 'C:\chiaki-src', 'C:\chiaki-stage') {
+            git init -q $tree
+            git -C $tree remote add origin $lock.chiaki_repository
+            git -C $tree fetch -q --filter=blob:none origin $pin
+            git -C $tree -c advice.detachedHead=false checkout -q $pin
+            git -C $tree submodule update -q --init --recursive
+          }
           # Apply exactly the patch list the verifier checks, in its order.
           $patches = (Select-String -Path scripts/remoteplay/verify-chiaki-stage.py -Pattern '"(\d{4}-[^"]+\.patch)"' -AllMatches).Matches |
             ForEach-Object { $_.Groups[1].Value }
