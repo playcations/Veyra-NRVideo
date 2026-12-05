@@ -241,7 +241,8 @@ jobs:
           # nanopb's generator runs `protoc` by name (docs/DEVELOPMENT.md: put protoc on the
           # generator subprocess PATH); scoped to this step only.
           $env:PATH = "$(Split-Path $env:RP_PROTOC);$env:PATH"
-          cmake --build C:\b --parallel --target veyra_qml_ui veyra_virtualcam_components
+          # -k 0: report every failing translation unit in one run, not just the first.
+          cmake --build C:\b --parallel --target veyra_qml_ui veyra_virtualcam_components -- -k 0
           $shaders = ninja -C C:\b -t targets all | ForEach-Object { ($_ -split ':')[0] } | Where-Object { $_ -match '^veyra_shader_' } | Sort-Object -Unique
           if ($shaders) { cmake --build C:\b --parallel --target @shaders }
 
