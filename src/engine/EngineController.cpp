@@ -88,6 +88,7 @@
 #include <limits>
 #include <new>
 #include <cmath>
+#include <cwchar>
 #include <deque>
 #include <algorithm>
 #include <utility>
@@ -2164,6 +2165,9 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
             // Adaptive multiplier (AdaptiveFgMultiplier.h, from PushFPS): per-pair multiplier from
             // the measured content rate, the configured one being the ceiling.
             AdaptiveFgGate adaptiveFgGate;bool adaptiveFgWas=false;int64_t nextAdaptiveFgLog=0;
+            // Per-gap frame generation (VEYRA_FG_PER_GAP): pair counts by chosen multiplier.
+            uint64_t perGapCounts[9]{};uint64_t perGapHitches=0;int64_t nextPerGapLog=0;
+            AdaptiveFgGate perGapNominalGate; // beat in whole refreshes, held 0.5 s
             static const double displayFgTestHz=[]{wchar_t v[16]{};return GetEnvironmentVariableW(L"VEYRA_TEST_DISPLAY_HZ",v,16)?std::clamp(_wtof(v),0.0,1000.0):0.0;}();
             // Live graph FG presents on a smoothed anchor (LiveArrivalSmoother).
             // VEYRA_TEST_LEGACY_LIVE_PACING=1 restores the callback anchor, the
@@ -4927,11 +4931,79 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                         previewFgMultiplier=std::clamp(needed,2u,options.fgMultiplier);
                     }
                 }
+                // Per-gap frame generation for live streams (follow-up to PR #382).
+                // After duplicate removal, real frames arrive a whole number of display
+                // refreshes apart, and a game that slips leaves longer gaps than its normal
+                // beat. The adaptive multiplier above averages the content rate over ~0.75 s,
+                // so a single long gap still froze. Here every pair is filled to the display
+                // cadence on its own: gap/refresh slots, so at 60 Hz a 30 FPS game gets 2X on
+                // 33 ms, 3X on 50 ms, 4X on 66 ms, and a 60 FPS game shows its real frames as
+                // they are (16.7 ms: no generated frame, DLSS history is only seeded) and gets
+                // 2X on a 33 ms slip. The game's own beat (nominal) is the measured content
+                // rate snapped to whole refreshes and held 0.5 s, so 30 and 60 FPS games (and
+                // 20/40 on other refreshes) both work. Pairs are presented on that beat (see
+                // perGapNominal100ns), so a gap up to one refresh longer than the beat fits
+                // without extra delay. Longer gaps are hitches and keep 2X; the limit is
+                // VEYRA_FG_PER_GAP_MAX_MS if set, else beat + one refresh + 5 ms. The chosen
+                // multiplier is the ceiling (the graph is built for it). Only the per-pair
+                // multiplier changes, so the FG cost model is not reset on each switch.
+                // VEYRA_FG_PER_GAP=1 enables it; it needs duplicate removal (content Auto).
+                static const bool perGapFgEnabled=GetEnvironmentVariableW(L"VEYRA_FG_PER_GAP",nullptr,0)>0;
+                static const int64_t perGapMaxOverride100ns=[]{
+                    wchar_t v[32]{};
+                    const auto n=GetEnvironmentVariableW(L"VEYRA_FG_PER_GAP_MAX_MS",v,32);
+                    if(n==0||n>=32)return int64_t(0);
+                    const double ms=std::wcstod(v,nullptr);
+                    return std::isfinite(ms)&&ms>0?int64_t(std::clamp(ms,10.0,120.0)*10000.0):int64_t(0);
+                }();
+                // The game's beat the per-gap pairs are presented on; 0 when per-gap is off.
+                int64_t perGapNominal100ns=0;
+                // This pair is one refresh long: show B as it is (no generated frame).
+                bool perGapPassThrough=false;
+                const bool perGapFg=perGapFgEnabled&&options.fg&&!isImage&&isStream&&dedupActive&&!adaptiveFg&&
+                    options.fgMultiplier>2&&!presentSinkFrameGeneration(options.settings.frameGenerationBackend);
+                if(perGapFg){
+                    const double refresh=displayFgTestHz>0?displayFgTestHz:presenter->displayRefreshHz();
+                    const double target=presentationEffective.outputRate==OutputRateMode::Custom&&std::isfinite(presentationEffective.customFps)&&
+                        presentationEffective.customFps>0?presentationEffective.customFps:refresh;
+                    const int64_t gap=pkt.duration.isUnknown()?0:pkt.duration.to100ns();
+                    const auto now100=host100ns();
+                    unsigned chosen=2;
+                    int64_t maxGap=0;
+                    if(target>0.01){
+                        const double period=1e7/target;
+                        // Beat in whole refreshes: 1 for a 60 FPS game at 60 Hz, 2 for 30 FPS.
+                        // Unknown while duplicate removal is still measuring: assume 2.
+                        const unsigned beat=pairContentFps>0.01?
+                            unsigned(std::clamp<long long>(std::llround(target/pairContentFps),1,4)):2u;
+                        const unsigned held=perGapNominalGate.update(beat,now100);
+                        perGapNominal100ns=int64_t(std::llround(period*double(held)));
+                        maxGap=perGapMaxOverride100ns>0?perGapMaxOverride100ns:
+                            perGapNominal100ns+int64_t(std::llround(period))+50000;
+                        if(gap>0&&gap<=maxGap){
+                            const auto slots=std::llround(double(gap)/period);
+                            if(slots<=1){perGapPassThrough=true;chosen=2;}
+                            else{
+                                chosen=unsigned(std::clamp<long long>(slots,2,(long long)options.fgMultiplier));
+                                while(chosen>2&&!displayFgMultiplierSelectable(options.settings.frameGenerationBackend,chosen))--chosen;
+                            }
+                        }else if(gap>maxGap)++perGapHitches;
+                    }
+                    previewFgMultiplier=chosen;
+                    ++perGapCounts[perGapPassThrough?1:std::min<unsigned>(chosen,8)];
+                    if(now100>=nextPerGapLog){nextPerGapLog=now100+50000000;
+                        veyra::log::info("per-gap-fg",std::format("revision={} backend={} ceiling={}X targetFps={:.2f} contentFps={:.2f} beatMs={:.2f} maxGapMs={:.1f} lastGapMs={:.2f} lastChosen={} pairs1x={} pairs2x={} pairs3x={} pairs4x={} pairs5x+={} hitches={}",
+                            options.settings.revision,frameGenerationBackendName(options.settings.frameGenerationBackend),options.fgMultiplier,target,pairContentFps,
+                            double(perGapNominal100ns)/1e4,double(maxGap)/1e4,double(gap)/1e4,perGapPassThrough?std::string("1X"):std::format("{}X",chosen),
+                            perGapCounts[1],perGapCounts[2],perGapCounts[3],perGapCounts[4],perGapCounts[5]+perGapCounts[6]+perGapCounts[7]+perGapCounts[8],perGapHitches));}
+                }
                 if(previewFgMultiplier!=lastPreviewFgMultiplier){
                     lastPreviewFgMultiplier=previewFgMultiplier;
-                    fgBudget.reset();recentNominal.reset();phaseHysteresis.reset();vfgOverload.reset();vfgCostSettling.reset();
-                    vfgChosenFgMs=vfgFastFgMs=vfgMixedFgMs=0;vfgChosenAt=0;
-                    clearFullTierBackoff();clearFgStepState();resetDisplayLock();
+                    if(!perGapFg){
+                        fgBudget.reset();recentNominal.reset();phaseHysteresis.reset();vfgOverload.reset();vfgCostSettling.reset();
+                        vfgChosenFgMs=vfgFastFgMs=vfgMixedFgMs=0;vfgChosenAt=0;
+                        clearFullTierBackoff();clearFgStepState();resetDisplayLock();
+                    }
                 }
                 // Live output hint: the panel cannot show more than one new picture
                 // per refresh, so suggest a multiplier that fits (DisplayFgBudget.h).
@@ -4979,9 +5051,12 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                 // steady nominal cadence (capturePeriod*2 for 60->30, smooth nominalPeriod
                 // for Auto-Dedup) rather than a transient 3-slot/4-slot hitch span (50/66.7ms).
                 // Actual A/B PTS timestamps stay untouched so motion interpolation stays exact.
+                // Per-gap pairs keep the normal content phase: a long gap is filled on the
+                // same grid instead of moving its whole pair later (see perGapNominal100ns).
                 const auto nominalPhaseInterval=
                     (cardTiming&&halfRate)?capturePeriod*2:
                     (cardTiming&&dedupActive)?contentDedup.nominalPeriod(capturePeriod):
+                    perGapNominal100ns>0?perGapNominal100ns:
                     liveInterval;
                 const bool stretchedPair=cardTiming&&(halfRate||dedupActive)&&liveInterval>nominalPhaseInterval*5/4;
                 const bool fgSmoothSession=cardTiming&&halfRate&&
@@ -5013,7 +5088,13 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                 // The pair's real span, as in 2.2.2: a stretched pair's generated frame is
                 // shown span/2 before B and must be ready there. schedulerSafeCap (nominal)
                 // still bounds the phase (#401).
-                const auto legacyPairDelay=presentSinkFrameGeneration(options.settings.frameGenerationBackend)?0:liveInterval+processingAllowance;
+                // Per-gap: every pair is presented one nominal content interval after its B
+                // arrives, whatever its own span. Generated frames sit at their source times
+                // before B, so a 50 ms gap's first frame is due as B arrives and A, the
+                // generated frames and B land one refresh apart; LivePairLatency still raises
+                // the phase when the GPU cannot make that (a 66 ms gap needs ~17 ms more).
+                const auto legacyPairDelay=presentSinkFrameGeneration(options.settings.frameGenerationBackend)?0:
+                    (perGapNominal100ns>0?perGapNominal100ns:liveInterval)+processingAllowance;
                 // Dedup corrects the content PTS, but the kept callbacks can still arrive
                 // 17/33 ms apart for a 40 fps game. Map both times through the capture clock.
                 const bool smoothAnchor=pairAnchoredLive&&options.fg&&!isStream&&!legacyLivePacing&&
@@ -5179,7 +5260,8 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                         // pair: later refreshes span one hold interval and keep their FG (a still
                         // is never "zero compute"; comparing with the nominal beat instead skipped
                         // every refresh of a still that had no learned beat).
-                        const bool stretchedHold=dedupHoldInterval100ns>0&&batch.b100ns-batch.a100ns>dedupHoldInterval100ns*5/4;
+                        // Per-gap one-refresh pair: like a held still, no FG and not a rejection.
+                        const bool stretchedHold=(dedupHoldInterval100ns>0&&batch.b100ns-batch.a100ns>dedupHoldInterval100ns*5/4)||perGapPassThrough;
                         // Allow enforceAdmissionFloor during warmingHistory too (bounded by phaseLimit)
                         // so a low learned phase cannot permanently reject history reseeds (#481),
                         // while keeping steady-state pairLatency.observe restricted to !warmingHistory.
@@ -5385,6 +5467,13 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                         if(decision==pipeline::EnhanceGraph::FgDecision::Skip&&!admitted&&!dryRun&&!stretchedHold&&!held&&!warmingHistory&&!historyReset&&
                            options.settings.frameGenerationBackend!=FrameGenerationBackend::Vfg&&options.settings.frameGenerationBackend!=FrameGenerationBackend::AmdVfg&&options.settings.frameGenerationBackend!=FrameGenerationBackend::Rife&&
                            !legacyRejectionHold&&fgBudget.canAdmit(now,deadline,elapsed,presentP95,true,captureQueuedGpuMs)){
+                            decision=pipeline::EnhanceGraph::FgDecision::Seed;seeded=true;
+                        }
+                        // Keep DLSS history continuous across per-gap one-refresh pairs, so the
+                        // next longer gap can generate at once instead of reseeding.
+                        if(perGapPassThrough&&decision==pipeline::EnhanceGraph::FgDecision::Skip&&!historyReset&&
+                           options.settings.frameGenerationBackend!=FrameGenerationBackend::Vfg&&options.settings.frameGenerationBackend!=FrameGenerationBackend::AmdVfg&&
+                           options.settings.frameGenerationBackend!=FrameGenerationBackend::Rife){
                             decision=pipeline::EnhanceGraph::FgDecision::Seed;seeded=true;
                         }
                         {
@@ -6036,7 +6125,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
 #endif
                         appFg=options.fg&&!presentSinkFrameGeneration(options.settings.frameGenerationBackend),
                         vfgQuality=options.settings.frameGenerationBackend==FrameGenerationBackend::Vfg?int(options.settings.vfgQuality):-1,
-                        &seekDecoded,&seekStarted,&seekDemuxDone,&audio,&audioPipe,&audioStarted,&cadence,&ctx,&fileAudioAlignPending,&fileAwaitingVideo,&fileInputEnded,&generatedDropCap,&generatedDropCapacity,&generatedDropDeadline,&playbackRate,&frameFlow,&graph,&host100ns,&isCapture,&isImage,isLiveStream,&liveArrival,&livePresent,&liveScheduler,&nextFgDeadlineLog,&nowMs,&options,&pendingCompletions,&physicalCapture,&processingGraph,&presentEntryDeviation,&presentReturnDeviation,&presentationEffective,&presentationGeneration,&presentationPaced,&liveDisplayCapacityStalled,&liveDisplayHistoryResetPending,cardCapacityRecovery,liveDisplayCapacityTimeout,&presentationSkippedGenerated,&presenter,&ring,&runSessionId,&seekPreviewPending,&observeFrameReady,&traceSubframe,&traceCpu,&captureStarting,&rawFirstPresent,&lastRawPresent,&firstEnhancedRevision,&retiredCapturePreview,&capturePreviewWindow,&rawSurfaceRevealed,privateTrace,traceSubframes,watch,step,timeline,captureArrival,sourceArrivalHost=pkt.arrivalHost100ns,baselineReady,delayEnhanced,activeSeekId,lineage,jobGeneration,rereadCached,recoveredDisplay,sourceIntervalMs,fileGpuHeadroom,submitThenPresent,generatedGrace=liveGeneratedGrace,smoothedCapacity=smoothTransportAnchor||smoothContentAnchor,halfRate,dedupActive,pairFgHeld,loadRatioNow,ultraLowLatency,smoothLatency,legacyLateGenerated,captureClockCorrected,hasDriverPts,driverPts100ns,flow=frameFlow,&deadlineMargin,learnDeadlineMargin=marginPair&&!precedingHalfRatePair,pairExtra,vrrFrameInterval=nominalPhaseInterval/std::max(1u,previewFgMultiplier),&displayLock,&displayLockAllowance,&displayLockStats,&displayLockActive,&nextDisplayLockLog,&setDisplayLockActive,&resetDisplayLock,sliceGuard,&sliceHoldCount,&slicePrepareSkips,&nextSliceLog](int64_t now)->LiveGpuScheduler::Step{
+                        &seekDecoded,&seekStarted,&seekDemuxDone,&audio,&audioPipe,&audioStarted,&cadence,&ctx,&fileAudioAlignPending,&fileAwaitingVideo,&fileInputEnded,&generatedDropCap,&generatedDropCapacity,&generatedDropDeadline,&playbackRate,&frameFlow,&graph,&host100ns,&isCapture,&isImage,isLiveStream,&liveArrival,&livePresent,&liveScheduler,&nextFgDeadlineLog,&nowMs,&options,&pendingCompletions,&physicalCapture,&processingGraph,&presentEntryDeviation,&presentReturnDeviation,&presentationEffective,&presentationGeneration,&presentationPaced,&liveDisplayCapacityStalled,&liveDisplayHistoryResetPending,cardCapacityRecovery,liveDisplayCapacityTimeout,&presentationSkippedGenerated,&presenter,&ring,&runSessionId,&seekPreviewPending,&observeFrameReady,&traceSubframe,&traceCpu,&captureStarting,&rawFirstPresent,&lastRawPresent,&firstEnhancedRevision,&retiredCapturePreview,&capturePreviewWindow,&rawSurfaceRevealed,privateTrace,traceSubframes,watch,step,timeline,captureArrival,sourceArrivalHost=pkt.arrivalHost100ns,baselineReady,delayEnhanced,activeSeekId,lineage,jobGeneration,rereadCached,recoveredDisplay,sourceIntervalMs,fileGpuHeadroom,submitThenPresent,generatedGrace=liveGeneratedGrace,smoothedCapacity=smoothTransportAnchor||smoothContentAnchor,halfRate,dedupActive,pairFgHeld,loadRatioNow,ultraLowLatency,smoothLatency,legacyLateGenerated,captureClockCorrected,hasDriverPts,driverPts100ns,flow=frameFlow,&deadlineMargin,learnDeadlineMargin=marginPair&&!precedingHalfRatePair,pairExtra,perGapPairs=perGapNominal100ns>0,vrrFrameInterval=nominalPhaseInterval/std::max(1u,previewFgMultiplier),&displayLock,&displayLockAllowance,&displayLockStats,&displayLockActive,&nextDisplayLockLog,&setDisplayLockActive,&resetDisplayLock,sliceGuard,&sliceHoldCount,&slicePrepareSkips,&nextSliceLog](int64_t now)->LiveGpuScheduler::Step{
 
                         using State=LiveGpuScheduler::State;auto& batch=watch->output;auto& s=*step;
                         // The graph may have started this capture frame before an older batch
@@ -6197,7 +6286,9 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                                 const int64_t rawPairSpan=(batch.batch.a100ns>=0&&batch.batch.b100ns>batch.batch.a100ns&&
                                     batch.batch.b100ns-batch.batch.a100ns<10000000)?(batch.batch.b100ns-batch.batch.a100ns):0;
                                 const bool smooth3xBatch=watch->smoothPromoted3x&&batch.batch.count==3u&&rawPairSpan>0;
-                                const double lockSourceIntervalMs=smooth3xBatch?(double(rawPairSpan)/10000.0):sourceIntervalMs;
+                                // Per-gap pairs spread their frames over the pair's own span (a 66 ms gap
+                                // at 4X is one refresh per frame), not over the nominal beat.
+                                const double lockSourceIntervalMs=(smooth3xBatch||(perGapPairs&&rawPairSpan>0))?(double(rawPairSpan)/10000.0):sourceIntervalMs;
                                 const unsigned lockCadenceBatchCount=smooth3xBatch?2u:batch.batch.count;
                                 DisplayLockedPacing::EligibilityInput lockIn;
                                 lockIn.appFg=appFg;
@@ -6225,7 +6316,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                                     lockVirtual=grid.virtualGrid;
                                     lockGrid={grid.lastVblank100ns,grid.period100ns,grid.latch100ns};
                                     if(displayLockStats.epoch!=item.identity.epoch||displayLockStats.revision!=item.identity.settingsRevision||
-                                       displayLockStats.batchCount!=lockCadenceBatchCount){
+                                       (!perGapPairs&&displayLockStats.batchCount!=lockCadenceBatchCount)){
                                         displayLock.reset();displayLockAllowance.reset();
                                         displayLockStats.epoch=item.identity.epoch;
                                         displayLockStats.revision=item.identity.settingsRevision;
