@@ -4961,7 +4961,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                 // This pair is one refresh long: show B as it is (no generated frame).
                 bool perGapPassThrough=false;
                 const bool perGapFg=perGapFgEnabled&&options.fg&&!isImage&&isStream&&dedupActive&&!adaptiveFg&&
-                    options.fgMultiplier>2&&!presentSinkFrameGeneration(options.settings.frameGenerationBackend);
+                    options.fgMultiplier>=2&&!presentSinkFrameGeneration(options.settings.frameGenerationBackend);
                 if(perGapFg){
                     const double refresh=displayFgTestHz>0?displayFgTestHz:presenter->displayRefreshHz();
                     const double target=presentationEffective.outputRate==OutputRateMode::Custom&&std::isfinite(presentationEffective.customFps)&&
