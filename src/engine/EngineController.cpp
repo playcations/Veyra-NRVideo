@@ -5132,6 +5132,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                 }();
                 // The game's beat the per-gap pairs are presented on; 0 when per-gap is off.
                 int64_t perGapNominal100ns=0;
+                int64_t perGapPairSpan100ns=0;
                 // This pair is one refresh long: show B as it is (no generated frame).
                 bool perGapPassThrough=false;
                 const bool perGapFg=perGapFgEnabled&&options.fg&&!isImage&&isStream&&dedupActive&&!adaptiveFg&&
@@ -5158,6 +5159,7 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                             const auto slots=std::llround(double(gap)/period);
                             if(slots<=1){perGapPassThrough=true;chosen=2;}
                             else{
+                                perGapPairSpan100ns=gap;
                                 chosen=unsigned(std::clamp<long long>(slots,2,(long long)options.fgMultiplier));
                                 while(chosen>2&&!displayFgMultiplierSelectable(options.settings.frameGenerationBackend,chosen))--chosen;
                             }
@@ -5268,8 +5270,8 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                 // before B, so a 50 ms gap's first frame is due as B arrives and A, the
                 // generated frames and B land one refresh apart; LivePairLatency still raises
                 // the phase when the GPU cannot make that (a 66 ms gap needs ~17 ms more).
-                const auto legacyPairDelay=presentSinkFrameGeneration(options.settings.frameGenerationBackend)?0:
-                    (perGapNominal100ns>0?perGapNominal100ns:liveInterval)+processingAllowance;
+                const auto legacyPairDelay=(presentSinkFrameGeneration(options.settings.frameGenerationBackend)||perGapPassThrough)?0:
+                    (perGapNominal100ns>0?std::max(perGapNominal100ns,perGapPairSpan100ns):liveInterval)+processingAllowance;
                 // Dedup corrects the content PTS, but the kept callbacks can still arrive
                 // 17/33 ms apart for a 40 fps game. Map both times through the capture clock.
                 const bool smoothAnchor=pairAnchoredLive&&options.fg&&!isStream&&!legacyLivePacing&&
@@ -5345,13 +5347,13 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                 // Keep the normal content phase through a one-slot correction or hitch dip.
                 // While LiveFgRejectionHold is active, do not overwrite selected_ with
                 // slewed-down pre-hold phases so recovery retains full legacyPairDelay headroom (#481).
-                const int64_t basePairDelay=marginPair?
+                const int64_t basePairDelay=(marginPair&&!perGapPassThrough)?
                     std::min(pairLatency.select(host100ns(),legacyPairDelay,nominalPhaseInterval,previewFgMultiplier,baseCappedAllowance,
                         slewCapturePhase,!precedingHalfRatePair&&!fgRejectionHold.held()&&!smoothPromoted3x,ultraLowLatency),baseSafeCap):
                     legacyPairDelay;
-                auto pairDelay=marginPair?
+                auto pairDelay=(marginPair&&!perGapPassThrough)?
                     std::min(basePairDelay+smoothPhaseOffset,schedulerSafeCap)+pairExtra:
-                    (fgSmoothSession?std::min(legacyPairDelay+smoothPhaseOffset,schedulerSafeCap):legacyPairDelay);
+                    (perGapPassThrough?int64_t(0):(fgSmoothSession?std::min(legacyPairDelay+smoothPhaseOffset,schedulerSafeCap):legacyPairDelay));
                 // Keep any phase above the new cap while it is slewing down.
                 const auto basePhaseLimit=std::min(slewCapturePhase?std::max(legacyPairDelay+baseCappedAllowance,basePairDelay):
                     legacyPairDelay+baseCappedAllowance,baseSafeCap);
