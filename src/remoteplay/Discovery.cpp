@@ -176,6 +176,10 @@ LocalPs5Preparation prepareLocalPs5(const NativeConnectRequest& request, std::st
     const bool ready = probe.changed.wait_for(lock, stop, 25s,
         [&] { return probe.state == CHIAKI_DISCOVERY_HOST_STATE_READY; });
     if (stop.stop_requested()) return Result::Canceled;
-    return ready ? Result::Ready : Result::WakeTimedOut;
+    if (!ready) return Result::WakeTimedOut;
+    // PS5 answers UDP discovery (9302) a few seconds before its Remote Play
+    // streaming daemon finishes initializing after Rest Mode wake.
+    probe.changed.wait_for(lock, stop, 3500ms, [] { return false; });
+    return stop.stop_requested() ? Result::Canceled : Result::Ready;
 }
 }
