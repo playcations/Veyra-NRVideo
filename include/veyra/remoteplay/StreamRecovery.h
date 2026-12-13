@@ -15,14 +15,16 @@ public:
         if(episodeRetries_&&now-healthySince_>=30000){episodeRetries_=0;return true;}
         return false;
     }
-    Action poll(int64_t now,bool loginPin,bool failed,bool retryAllowed=true,bool startupRetryAllowed=false){
+    Action poll(int64_t now,bool loginPin,bool failed,bool retryAllowed=true,bool startupRetryAllowed=false,bool retryStartupTimeout=false){
         const auto silent=now-lastProgress_;
         if(loginPin)return silent>=120000?Action::Fail:Action::Wait;
         if(failed&&!retryAllowed)return Action::Fail;
         // Each rebuilt session needs its own handshake/first-frame allowance.
         // A previous session having video must not shorten a new handshake.
-        if(failed||silent>=(currentVideo_?6000:startupTimeoutMs_)){
-            if((!everVideo_&&!(failed&&startupRetryAllowed))||episodeRetries_>=3)return Action::Fail;
+        const auto startupLimit=(!everVideo_&&retryStartupTimeout)?(startupTimeoutMs_<15000?startupTimeoutMs_:int64_t(15000)):startupTimeoutMs_;
+        if(failed||silent>=(currentVideo_?6000:startupLimit)){
+            const bool allowInitial=(failed&&startupRetryAllowed)||(!failed&&retryStartupTimeout);
+            if((!everVideo_&&!allowInitial)||episodeRetries_>=3)return Action::Fail;
             ++episodeRetries_;++reconnects_;return Action::Reconnect;
         }
         if(currentVideo_&&keyframes_<2&&silent>=1000+int64_t(keyframes_)*2000){++keyframes_;return Action::Keyframe;}
