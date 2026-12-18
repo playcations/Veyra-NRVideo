@@ -53,7 +53,7 @@ done
 if [[ -f "${NVDEC_SHARE}/avcodec-63-nvdec.dll" ]]; then
     VEYRA_VER="2.2.1"
     if [[ -f "/home/steamheadless/Applications/Veyra-2.2.0/current-version.txt" ]]; then
-        VEYRA_VER="$(tr -d '\r\n ' < /home/steamheadless/Applications/Veyra-2.2.0/current-version.txt)"
+        VEYRA_VER="$(head -n 1 /home/steamheadless/Applications/Veyra-2.2.0/current-version.txt | tr -d '\r\n ')"
     fi
     VEYRA_VER_DIR="/home/steamheadless/Applications/Veyra-2.2.0/versions/${VEYRA_VER}"
     if [[ -f "${VEYRA_VER_DIR}/avcodec-63.dll" ]]; then
