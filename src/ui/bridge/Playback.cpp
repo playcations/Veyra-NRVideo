@@ -507,6 +507,7 @@ void QmlPlayerBridge::openDirectPath(const QString& path, bool startupFullscreen
     }
     if (impl_->preOpen) impl_->preOpen();
     auto options = impl_->options;
+    if (qEnvironmentVariableIntValue("VEYRA_TEST_CAPTURE_REPLAY") > 0) options.captureReplayForTest = true;
     options.softwareDecode = impl_->prefString("decode") == QLatin1String("software");
     options.hardwareDecodeOnly = impl_->prefString("decode") == QLatin1String("hardware");
     options.deinterlace=deinterlaceAvailable()&&impl_->prefBool("deinterlace",true);
