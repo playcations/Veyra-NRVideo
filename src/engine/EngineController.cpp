@@ -80,6 +80,7 @@
 #include "CaptureGraphPreparation.h"
 #include "CaptureDriverWorker.h"
 #include "veyra/engine/EffectChain.h"
+#include "veyra/engine/PerGapFg.h"
 #include "veyra/engine/PosterFrame.h"
 #include <avrt.h>
 #include <chrono>
@@ -4989,9 +4990,9 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                 // The game's beat the per-gap pairs are presented on; 0 when per-gap is off.
                 int64_t perGapNominal100ns=0;
                 int64_t perGapPairSpan100ns=0;
-                // This pair is one refresh long: show B as it is (no generated frame).
+                // This pair is one refresh long (or a long hitch): show B as it is (no generated frame).
                 bool perGapPassThrough=false;
-                const bool perGapFg=perGapFgEnabled&&options.fg&&!isImage&&isStream&&dedupActive&&!adaptiveFg&&
+                const bool perGapFg=perGapFgEnabled&&options.fg&&!isImage&&(isStream||options.captureReplayForTest)&&dedupActive&&!adaptiveFg&&
                     options.fgMultiplier>=2&&!presentSinkFrameGeneration(options.settings.frameGenerationBackend);
                 if(perGapFg){
                     const double refresh=displayFgTestHz>0?displayFgTestHz:presenter->displayRefreshHz();
@@ -4999,28 +5000,14 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                         presentationEffective.customFps>0?presentationEffective.customFps:refresh;
                     const int64_t gap=pkt.duration.isUnknown()?0:pkt.duration.to100ns();
                     const auto now100=host100ns();
-                    unsigned chosen=2;
-                    int64_t maxGap=0;
-                    if(target>0.01){
-                        const double period=1e7/target;
-                        // Beat in whole refreshes: 1 for a 60 FPS game at 60 Hz, 2 for 30 FPS.
-                        // Unknown while duplicate removal is still measuring: assume 2.
-                        const unsigned beat=pairContentFps>0.01?
-                            unsigned(std::clamp<long long>(std::llround(target/pairContentFps),1,4)):2u;
-                        const unsigned held=perGapNominalGate.update(beat,now100);
-                        perGapNominal100ns=int64_t(std::llround(period*double(held)));
-                        maxGap=perGapMaxOverride100ns>0?perGapMaxOverride100ns:
-                            perGapNominal100ns+int64_t(std::llround(period))+50000;
-                        if(gap>0&&gap<=maxGap){
-                            const auto slots=std::llround(double(gap)/period);
-                            if(slots<=1){perGapPassThrough=true;chosen=2;}
-                            else{
-                                perGapPairSpan100ns=gap;
-                                chosen=unsigned(std::clamp<long long>(slots,2,(long long)options.fgMultiplier));
-                                while(chosen>2&&!displayFgMultiplierSelectable(options.settings.frameGenerationBackend,chosen))--chosen;
-                            }
-                        }else if(gap>maxGap)++perGapHitches;
-                    }
+                    const auto pg=evaluatePerGapFg(options.settings.frameGenerationBackend,options.fgMultiplier,
+                        target,pairContentFps,gap,now100,perGapNominalGate,perGapMaxOverride100ns);
+                    perGapNominal100ns=pg.nominal100ns;
+                    perGapPairSpan100ns=pg.pairSpan100ns;
+                    perGapPassThrough=pg.passThrough;
+                    if(pg.hitch)++perGapHitches;
+                    const unsigned chosen=pg.multiplier;
+                    const int64_t maxGap=pg.maxGap100ns;
                     previewFgMultiplier=chosen;
                     ++perGapCounts[perGapPassThrough?1:std::min<unsigned>(chosen,8)];
                     if(now100>=nextPerGapLog){nextPerGapLog=now100+50000000;
