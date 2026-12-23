@@ -5257,8 +5257,15 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                 // before B, so a 50 ms gap's first frame is due as B arrives and A, the
                 // generated frames and B land one refresh apart; LivePairLatency still raises
                 // the phase when the GPU cannot make that (a 66 ms gap needs ~17 ms more).
-                const auto legacyPairDelay=(presentSinkFrameGeneration(options.settings.frameGenerationBackend)||perGapPassThrough)?0:
-                    (perGapNominal100ns>0?std::max(perGapNominal100ns,perGapPairSpan100ns):liveInterval)+processingAllowance;
+                const bool ultraLowLatency=presentationEffective.latencyProfile==LatencyProfile::UltraLow;
+                const auto perGapSpan=perGapNominal100ns>0?std::max(perGapNominal100ns,perGapPairSpan100ns):liveInterval;
+                auto legacyPairDelay=(presentSinkFrameGeneration(options.settings.frameGenerationBackend)||perGapPassThrough)?int64_t(0):
+                    (perGapSpan+processingAllowance);
+                if(perGapFg&&!perGapPassThrough&&ultraLowLatency&&previewFgMultiplier>=2&&legacyPairDelay>0){
+                    if(const auto predMs=fgBudget.predicted(host100ns(),false);predMs&&std::isfinite(*predMs)&&*predMs>0.0){
+                        legacyPairDelay=computePerGapUltraLowPairDelay100ns(legacyPairDelay,perGapSpan,previewFgMultiplier,*predMs);
+                    }
+                }
                 // Dedup corrects the content PTS, but the kept callbacks can still arrive
                 // 17/33 ms apart for a 40 fps game. Map both times through the capture clock.
                 const bool smoothAnchor=pairAnchoredLive&&options.fg&&!isStream&&!legacyLivePacing&&
@@ -5298,7 +5305,6 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                 const int64_t learnedAllowance=!marginPair||smoothContentAnchor?0:phaseNoHysteresis?fgBudget.phaseAllowance(host100ns(),nominalPhaseInterval):
                     phaseHysteresis.apply(host100ns(),fgBudget.fullLoadRatio(host100ns(),budgetInterval),fgBudget.fgCost100ns(host100ns()));
                 const int64_t fgPhaseAllowance=pairBudgetClock.limit2x(learnedAllowance,processingAllowance,pairExtra);
-                const bool ultraLowLatency=presentationEffective.latencyProfile==LatencyProfile::UltraLow;
                 // C1-C3 (2.2.3 plan): latency that buys smoothness only for the Smooth profile.
                 const bool smoothLatency=presentationEffective.latencyProfile==LatencyProfile::Smooth;
                 const unsigned lagProfile=unsigned(presentationEffective.latencyProfile);

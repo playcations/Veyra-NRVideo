@@ -80,4 +80,36 @@ inline PerGapFgDecision evaluatePerGapFg(
     return out;
 }
 
+// Compute the UltraLow pair scheduling delay for a per-gap generated pair.
+//
+// Legacy per-gap delay uses `span + baseCost`, which schedules the first
+// generated frame at `span / M + baseCost` after B arrives (e.g. 16.67 + 13 =
+// 29.7 ms on a 30->60 Hz 2X pair) even when the GPU finishes in ~16 ms,
+// wasting ~10-15 ms of idle scheduling hold on every pair.
+//
+// In UltraLow mode, once we have a measured GPU cost (`predictedGpuMs`), the
+// earliest generated frame sits `span * (M - 1) / M` before B, so scheduling B
+// at `span * (M - 1) / M + predictedGpu + cpuAndMargin` gives the earliest
+// generated frame `predictedGpu + cpuAndMargin` to complete (zero drops, exact
+// output cadence) while trimming the wasted idle hold. Always clamped to
+// `legacyDelay100ns` so slower GPUs never incur extra delay.
+inline int64_t computePerGapUltraLowPairDelay100ns(
+    int64_t legacyDelay100ns,
+    int64_t pairSpan100ns,
+    unsigned multiplier,
+    double predictedGpuMs,
+    double cpuAndMarginMs = 4.5)
+{
+    if (legacyDelay100ns <= 0 || pairSpan100ns <= 0 || multiplier < 2 ||
+        !std::isfinite(predictedGpuMs) || predictedGpuMs <= 0.0 ||
+        !std::isfinite(cpuAndMarginMs) || cpuAndMarginMs < 0.0) {
+        return legacyDelay100ns;
+    }
+    const int64_t earliestGenOffset = (pairSpan100ns * int64_t(multiplier - 1)) / int64_t(multiplier);
+    const int64_t workBudget = std::max<int64_t>(
+        50000, // >= 5.0 ms floor above earliest generated frame offset
+        int64_t(std::llround((predictedGpuMs + cpuAndMarginMs) * 10000.0)));
+    return std::min(legacyDelay100ns, earliestGenOffset + workBudget);
+}
+
 } // namespace veyra::engine
