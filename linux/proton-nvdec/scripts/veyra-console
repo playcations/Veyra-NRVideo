@@ -110,6 +110,9 @@ if ! pgrep -f 'veyra_qml_ui[.]exe' >/dev/null; then
     export VEYRA_NVDEC_LOG="${VEYRA_NVDEC_LOG:-1}"
     # Per-gap frame generation (feat/per-gap-fg builds only; stock Veyra ignores it).
     export VEYRA_FG_PER_GAP="${VEYRA_FG_PER_GAP:-1}"
+    # Cap per-gap target rate at 60 fps even on 120 Hz virtual displays so Display outputRate
+    # (no +16.5 ms Custom rateDue stall, DisplayLockedPacing enabled) stays active.
+    export VEYRA_FG_PER_GAP_TARGET_FPS="${VEYRA_FG_PER_GAP_TARGET_FPS:-60}"
     nohup "/home/steamheadless/.local/share/Steam/steamapps/common/Proton 11.0/proton" \
         waitforexitandrun "/home/steamheadless/Applications/Veyra-2.2.0/Veyra.exe" \
         >/home/steamheadless/.local/state/veyra/launcher.log 2>&1 </dev/null &

@@ -5131,6 +5131,13 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                     const double ms=std::wcstod(v,nullptr);
                     return std::isfinite(ms)&&ms>0?int64_t(std::clamp(ms,10.0,120.0)*10000.0):int64_t(0);
                 }();
+                static const double perGapTargetFpsOverride=[]{
+                    wchar_t v[32]{};
+                    const auto n=GetEnvironmentVariableW(L"VEYRA_FG_PER_GAP_TARGET_FPS",v,32);
+                    if(n==0||n>=32)return 0.0;
+                    const double fps=std::wcstod(v,nullptr);
+                    return std::isfinite(fps)&&fps>0?std::clamp(fps,24.0,480.0):0.0;
+                }();
                 // The game's beat the per-gap pairs are presented on; 0 when per-gap is off.
                 int64_t perGapNominal100ns=0;
                 int64_t perGapPairSpan100ns=0;
@@ -5140,8 +5147,10 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                     options.fgMultiplier>=2&&!presentSinkFrameGeneration(options.settings.frameGenerationBackend);
                 if(perGapFg){
                     const double refresh=displayFgTestHz>0?displayFgTestHz:presenter->displayRefreshHz();
-                    const double target=presentationEffective.outputRate==OutputRateMode::Custom&&std::isfinite(presentationEffective.customFps)&&
+                    const double baseTarget=presentationEffective.outputRate==OutputRateMode::Custom&&std::isfinite(presentationEffective.customFps)&&
                         presentationEffective.customFps>0?presentationEffective.customFps:refresh;
+                    const double target=perGapTargetFpsOverride>0?
+                        (baseTarget>0?std::min(baseTarget,perGapTargetFpsOverride):perGapTargetFpsOverride):baseTarget;
                     const int64_t gap=pkt.duration.isUnknown()?0:pkt.duration.to100ns();
                     const auto now100=host100ns();
                     const auto pg=evaluatePerGapFg(options.settings.frameGenerationBackend,options.fgMultiplier,
